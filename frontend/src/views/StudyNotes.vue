@@ -45,28 +45,62 @@
           <el-tag v-if="n.category" size="small" effect="plain">{{ n.category }}</el-tag>
           <el-tag v-for="t in (n.tags || [])" :key="t" size="small" type="info" effect="plain">{{ t }}</el-tag>
           <el-tag v-if="n.source === 'explain'" size="small" type="warning" effect="plain">AI 讲解</el-tag>
+          <el-tag v-if="n.is_public" size="small" type="success" effect="plain">已公开</el-tag>
+          <el-tag v-else size="small" type="info" effect="plain">私有</el-tag>
           <el-tag v-if="n.attachments?.length" size="small" type="info" effect="dark">📎 {{ n.attachments.length }}</el-tag>
+          <span v-if="n.share_post_id || n.share_moment_id" class="note-shared"
+                title="已发布到社区">🔗</span>
           <span class="note-time">{{ fmtTime(n.updated_at) }}</span>
         </div>
       </div>
     </div>
 
-    <!-- 笔记阅读视图（单击卡片：直接看渲染后的正文） -->
-    <el-dialog v-model="viewerVisible" :title="viewer.title || '笔记'" width="760px" top="6vh">
-      <div v-loading="viewerLoading" class="viewer-body">
-        <div class="viewer-meta">
-          <el-tag v-if="viewer.category" size="small" effect="plain">{{ viewer.category }}</el-tag>
-          <el-tag v-for="t in (viewer.tags || [])" :key="t" size="small" type="info" effect="plain">{{ t }}</el-tag>
-          <el-tag v-if="viewer.source === 'explain'" size="small" type="warning" effect="plain">AI 讲解</el-tag>
-          <span class="note-time">{{ fmtTime(viewer.updated_at) }}</span>
+    <!-- 笔记阅读视图（单击卡片：直接看渲染后的正文；窗口可拖拽缩放，内容区独立滚动） -->
+    <el-dialog v-model="viewerVisible" :width="viewerSize.w + 'px'" :top="viewerSize.top + 'px'"
+               :fullscreen="viewerSize.full" :close-on-click-modal="false" :show-close="false"
+               draggable class="editor-dialog">
+      <template #header="{ close }">
+        <div class="ed-head">
+          <div class="ed-head-main">
+            <span class="ed-title">{{ viewer.title || '笔记' }}</span>
+            <span class="ed-sub">拖动右下角可调整窗口大小{{ viewerSize.full ? '（放大模式下已禁用）' : '' }}，正文可滚动阅读</span>
+          </div>
+          <div class="ed-tools">
+            <el-button size="small" text @click="resetViewerSize">复位</el-button>
+            <el-button size="small" text @click="toggleViewerFull">
+              {{ viewerSize.full ? '还原' : '放大' }}
+            </el-button>
+            <el-button size="small" text @click="close">✕</el-button>
+          </div>
         </div>
-        <el-scrollbar max-height="60vh">
+      </template>
+      <div class="viewer-shell">
+        <div v-loading="viewerLoading" class="viewer-body viewer-scroll" :style="viewerBodyStyle">
+          <div class="viewer-meta">
+            <el-tag v-if="viewer.category" size="small" effect="plain">{{ viewer.category }}</el-tag>
+            <el-tag v-for="t in (viewer.tags || [])" :key="t" size="small" type="info" effect="plain">{{ t }}</el-tag>
+            <el-tag v-if="viewer.source === 'explain'" size="small" type="warning" effect="plain">AI 讲解</el-tag>
+            <span class="note-time">{{ fmtTime(viewer.updated_at) }}</span>
+          </div>
           <MdView :content="viewer.content || '（空白笔记）'" class="viewer-content" />
-        </el-scrollbar>
-        <MaterialAttachments :items="viewer.attachments || []" />
+          <MaterialAttachments :items="viewer.attachments || []" />
+          <div v-if="viewer.share_post_id || viewer.share_moment_id" class="viewer-shared">
+            <el-link v-if="viewer.share_post_id" type="primary" :underline="false"
+                     @click="router.push(`/community/${viewer.share_post_id}`)">已发布为社区帖子，查看该帖</el-link>
+            <el-link v-if="viewer.share_moment_id" type="primary" :underline="false"
+                     @click="router.push(`/community/moments/${viewer.share_moment_id}`)">已发布为社区动态，查看动态</el-link>
+          </div>
+        </div>
+        <span v-if="!viewerSize.full" class="dlg-grip" title="拖动调节窗口大小"
+              @mousedown.stop="startViewerGrip"></span>
       </div>
       <template #footer>
         <el-button type="danger" plain @click="removeNoteFromViewer">删除</el-button>
+        <span class="switch-box">
+          <el-switch v-model="viewer.is_public" @change="toggleNotePublic" />
+          <span class="switch-label">公开给同学看</span>
+        </span>
+        <el-button @click="openShare">发布到社区</el-button>
         <el-button @click="viewerVisible = false">关闭</el-button>
         <el-button type="primary" @click="editFromViewer">编辑</el-button>
       </template>
@@ -195,16 +229,50 @@
         </div>
       </div>
     </el-dialog>
+
+    <!-- 发布到社区：帖子 / 微博动态二选一（已发过的通道置灰） -->
+    <el-dialog v-model="shareVisible" title="发布到社区" width="440px"
+               :close-on-click-modal="false" :close-on-press-escape="!sharing">
+      <template v-if="!shareBlocked">
+        <el-radio-group v-model="shareTarget" class="share-targets">
+          <el-radio value="post" :disabled="!canSharePost">
+            社区帖子（经验 / 资源区，可被检索与回复）{{ canSharePost ? '' : ' · 已发布' }}
+          </el-radio>
+          <el-radio value="moment" :disabled="!canShareMoment">
+            微博动态（动态流，适合短阅读与转发）{{ canShareMoment ? '' : ' · 已发布' }}
+          </el-radio>
+        </el-radio-group>
+        <div class="share-row">
+          <el-switch v-model="shareAnonymous" />
+          <span class="share-label">匿名发布</span>
+        </div>
+        <p class="share-tip">发布后会同时把这篇笔记设为公开，同学可只读查看。</p>
+      </template>
+      <div v-else class="share-done">
+        <p class="share-done-text">这篇笔记已发布到社区：</p>
+        <el-link v-if="viewer.share_post_id" type="primary" :underline="false"
+                 @click="router.push(`/community/${viewer.share_post_id}`)">查看社区帖子</el-link>
+        <el-link v-if="viewer.share_moment_id" type="primary" :underline="false"
+                 @click="router.push(`/community/moments/${viewer.share_moment_id}`)">查看微博动态</el-link>
+      </div>
+      <template #footer>
+        <el-button :disabled="sharing" @click="shareVisible = false">取消</el-button>
+        <el-button v-if="!shareBlocked" type="primary" :loading="sharing" @click="doShare">发布</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
 <script setup>
 import { ref, reactive, computed, onMounted } from 'vue'
+import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Search, Plus, Top, Picture, Paperclip, MagicStick } from '@element-plus/icons-vue'
 import request from '../utils/request'
 import { useDialogSize } from '../utils/dialogSize'
 import MdView from '../components/MdView.vue'
+
+const router = useRouter()
 import MdField from '../components/MdField.vue'
 import MaterialAttachments from '../components/MaterialAttachments.vue'
 
@@ -241,7 +309,7 @@ onMounted(load)
 // ── 阅读视图（单击卡片）：正文走全站统一 RichContent 渲染，不直接进编辑器 ──
 const viewerVisible = ref(false)
 const viewerLoading = ref(false)
-const viewer = reactive({ id: null, title: '', content: '', category: '', tags: [], source: '', pinned: false, attachments: [], updated_at: '' })
+const viewer = reactive({ id: null, title: '', content: '', category: '', tags: [], source: '', pinned: false, is_public: false, share_post_id: null, share_moment_id: null, attachments: [], updated_at: '' })
 
 async function openViewer(n) {
   viewer.id = n.id
@@ -251,6 +319,9 @@ async function openViewer(n) {
   viewer.tags = [...(n.tags || [])]
   viewer.source = n.source || ''
   viewer.pinned = !!n.pinned
+  viewer.is_public = !!n.is_public
+  viewer.share_post_id = n.share_post_id || null
+  viewer.share_moment_id = n.share_moment_id || null
   viewer.attachments = [...(n.attachments || [])]
   viewer.updated_at = n.updated_at || ''
   viewerVisible.value = true
@@ -260,10 +331,61 @@ async function openViewer(n) {
     const res = await request.get(`/api/learning/notes/${n.id}`)
     const d = res.data
     viewer.content = d.content || ''
+    viewer.is_public = !!d.is_public
+    viewer.share_post_id = d.share_post_id || null
+    viewer.share_moment_id = d.share_moment_id || null
     viewer.attachments = [...(d.attachments || [])]
     viewer.updated_at = d.updated_at || viewer.updated_at
   } catch (e) { /* 拦截器已提示 */ }
   viewerLoading.value = false
+}
+
+async function toggleNotePublic(on) {
+  try {
+    await request.put(`/api/learning/notes/${viewer.id}/public`, { is_public: !!on })
+    ElMessage.success(on ? '已公开，同学可只读查看' : '已设为私有')
+    await load()
+  } catch (e) {
+    viewer.is_public = !on
+  }
+}
+
+// ── 发布到社区：帖子 / 动态二选一；已发过的通道置灰 ──
+const shareVisible = ref(false)
+const sharing = ref(false)
+const shareTarget = ref('post')
+const shareAnonymous = ref(true)
+const canSharePost = computed(() => !viewer.share_post_id)
+const canShareMoment = computed(() => !viewer.share_moment_id)
+const shareBlocked = computed(() => !canSharePost.value && !canShareMoment.value)
+
+function openShare() {
+  if (!(viewer.content || '').trim()) {
+    ElMessage.warning('空白笔记先写点内容再发布')
+    return
+  }
+  shareTarget.value = canSharePost.value ? 'post' : 'moment'
+  shareAnonymous.value = true
+  shareVisible.value = true
+}
+
+async function doShare() {
+  if (shareBlocked.value) return
+  if (shareTarget.value === 'post' && !canSharePost.value) shareTarget.value = 'moment'
+  if (shareTarget.value === 'moment' && !canShareMoment.value) shareTarget.value = 'post'
+  sharing.value = true
+  try {
+    const res = await request.post(`/api/learning/notes/${viewer.id}/share`,
+      { target: shareTarget.value, anonymous: shareAnonymous.value })
+    ElMessage.success(res.data.existed ? '这篇笔记已经发布过了'
+      : (shareTarget.value === 'moment' ? '已发布为社区动态' : '已分享到社区中心'))
+    if (res.data.post_id) viewer.share_post_id = res.data.post_id
+    if (res.data.moment_id) viewer.share_moment_id = res.data.moment_id
+    viewer.is_public = true
+    shareVisible.value = false
+    await load()
+  } catch (e) { /* 拦截器已提示 */ }
+  sharing.value = false
 }
 
 function editFromViewer() {
@@ -295,6 +417,12 @@ const {
   size: editorSize, bodyStyle: editorBodyStyle,
   startGrip, toggleFull: toggleEditorFull, reset: resetEditorSize,
 } = useDialogSize('note_editor_size', { w: 960, h: 640 })
+
+// 阅读视图同一套尺寸能力：只读时也希望能拖大窗口、通读长文
+const {
+  size: viewerSize, bodyStyle: viewerBodyStyle,
+  startGrip: startViewerGrip, toggleFull: toggleViewerFull, reset: resetViewerSize,
+} = useDialogSize('note_viewer_size', { w: 880, h: 640 })
 
 const editorWords = computed(() => (editor.content || '').replace(/\s/g, '').length)
 
@@ -533,9 +661,19 @@ async function removeCard(cid) {
 .mode-hint { font-size: 12px; color: var(--text-muted); }
 .editor-preview { border: 1px solid var(--border-color); border-radius: 8px; padding: 12px 14px; min-height: 180px; }
 
+.viewer-shell { position: relative; }
 .viewer-body { display: flex; flex-direction: column; gap: 10px; }
 .viewer-meta { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
 .viewer-content { font-size: 14px; color: var(--text-primary); padding-right: 12px; }
+/* 阅读区滚动条：加宽并常显配色，长文浏览时能一眼看到还能往下翻 */
+.viewer-scroll::-webkit-scrollbar { width: 10px; }
+.viewer-scroll::-webkit-scrollbar-track { background: transparent; }
+.viewer-scroll::-webkit-scrollbar-thumb {
+  background: rgba(139, 92, 246, 0.35); border-radius: 6px; border: 2px solid transparent;
+  background-clip: padding-box;
+}
+.viewer-scroll::-webkit-scrollbar-thumb:hover { background: rgba(139, 92, 246, 0.6); background-clip: padding-box; }
+.viewer-scroll { scrollbar-width: thin; scrollbar-color: rgba(139, 92, 246, 0.45) transparent; }
 .viewer-attach { font-size: 12px; color: var(--text-muted); display: flex; align-items: center; flex-wrap: wrap; gap: 6px; border-top: 1px solid var(--border-color); padding-top: 10px; }
 .editor-images { font-size: 12px; color: var(--text-muted); }
 .img-label { margin-right: 6px; }
@@ -559,4 +697,16 @@ async function removeCard(cid) {
 .hc-topic { flex: 1; color: var(--text-primary); cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .hc-topic:hover { color: #0891b2; }
 .hc-time { font-size: 11px; color: var(--text-muted); }
+
+/* v7.27 公开与社区发布：与心得页同一套控件外观 */
+.switch-box { display: inline-flex; align-items: center; gap: 6px; margin: 0 4px; }
+.switch-label { font-size: 13px; color: var(--text-muted); }
+.viewer-shared { display: flex; flex-direction: column; gap: 6px; margin-top: 14px; }
+.share-targets { display: flex; flex-direction: column; gap: 10px; align-items: flex-start; margin-bottom: 14px; }
+.share-row { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
+.share-label { font-size: 13px; color: var(--text-muted); }
+.share-tip { font-size: 12px; color: var(--text-muted); margin: 0; }
+.share-done { display: flex; flex-direction: column; gap: 8px; }
+.share-done-text { margin: 0; font-size: 13px; color: var(--text-primary); }
+.note-shared { font-size: 12px; }
 </style>

@@ -376,3 +376,122 @@ def test_unauthorized_access_blocked(ins_ctx):
     tok, _ = _register(c, 'ins_guard')
     assert c.put('/api/learning/insights/1/public',
                  json={'is_public': True}, headers=_auth(tok)).status_code == 404
+
+
+def test_paper_kind_and_markdown_roundtrip(ins_ctx):
+    """v7.26 成果双形态：论文七段、列表按 kind 隔离、导出与导入 Markdown 闭环。"""
+    c = ins_ctx['c']
+    tok, _ = _register(c, 'ins_paper')
+
+    # 只写摘要也算一篇论文；返回段名表是七段
+    r = c.post('/api/learning/insights', json={
+        'kind': 'paper', 'title': '分层教学对成绩的影响',
+        'abstract': '研究分层作业对期中成绩的影响。',
+        'keywords': '分层教学；成绩；对照实验',
+    }, headers=_auth(tok))
+    assert r.status_code == 201, r.get_json()
+    paper = r.get_json()['insight']
+    pid = paper['id']
+    assert paper['kind'] == 'paper' and paper['kind_label'] == '学术论文'
+    assert len(paper['section_labels']) == 7 and paper['section_labels']['abstract'] == '摘要'
+    # 论文段平铺在顶层，前端可统一遍历
+    assert paper['method'] == '' and '引言' in paper['section_labels']['intro']
+
+    # 列表按 kind 隔离：论文页看不到心得，心得页也看不到论文
+    assert c.get('/api/learning/insights?kind=paper', headers=_auth(tok)).get_json()['total'] == 1
+    assert c.get('/api/learning/insights?kind=insight', headers=_auth(tok)).get_json()['total'] == 0
+
+    # 导出：带标题与段名，可直接落成 .md
+    r = c.get(f'/api/learning/insights/{pid}/export.md', headers=_auth(tok))
+    assert r.status_code == 200 and 'markdown' in r.headers['Content-Type']
+    text = r.data.decode('utf-8')
+    assert text.startswith('# 分层教学对成绩的影响') and '## 摘要' in text
+    assert '## 参考文献' not in text          # 空段不出现在导出文件里
+
+    # 导入：按「## 段名」还原分段，标题取一级标题
+    md = '# 导入的论文\n\n## 引言\n背景。\n\n## 研究方法\n问卷。\n'
+    r = c.post('/api/learning/insights/import', json={'kind': 'paper', 'content': md},
+               headers=_auth(tok))
+    assert r.status_code == 201, r.get_json()
+    got = r.get_json()['insight']
+    assert got['title'] == '导入的论文' and got['intro'] == '背景。' and got['method'] == '问卷。'
+    assert c.get('/api/learning/insights?kind=paper', headers=_auth(tok)).get_json()['total'] == 2
+
+
+def test_note_public_and_share_to_community(ins_ctx):
+    """v7.27 笔记公开/私有 + 发布社区：公开他人可读、私有对外 404、动态幂等回链。"""
+    c = ins_ctx['c']
+    tok, _ = _register(c, 'note_owner_v727')
+    r = c.post('/api/learning/notes', json={
+        'title': '线性代数的三个视角', 'content': '# 行视图\n矩阵乘法是行向量组合。'}, headers=_auth(tok))
+    assert r.status_code in (200, 201), r.get_json()
+    nid = r.get_json().get('id') or r.get_json().get('note', {}).get('id')
+
+    # 默认私有：他人 404，不泄露存在性
+    tok2, _ = _register(c, 'note_reader_v727')
+    assert c.get(f'/api/learning/notes/{nid}', headers=_auth(tok2)).status_code == 404
+
+    # 公开后他人可只读，且带 owner
+    r = c.put(f'/api/learning/notes/{nid}/public', json={'is_public': True}, headers=_auth(tok))
+    assert r.status_code == 200 and r.get_json()['is_public'] is True
+    r = c.get(f'/api/learning/notes/{nid}', headers=_auth(tok2))
+    assert r.status_code == 200 and r.get_json()['owner']['username'] == 'note_owner_v727'
+
+    # 发布为动态：成功且幂等（第二次回 existed）
+    r = c.post(f'/api/learning/notes/{nid}/share', json={'target': 'moment'}, headers=_auth(tok))
+    assert r.status_code == 201, r.get_json()
+    mid = r.get_json()['moment_id']
+    r = c.post(f'/api/learning/notes/{nid}/share', json={'target': 'moment'}, headers=_auth(tok))
+    assert r.status_code == 200 and r.get_json().get('existed') is True
+
+
+def test_notebook_share_publishes_and_links(ins_ctx):
+    """v7.27 代码笔记本发布社区：帖子落库、visibility 转公开、重复发布回原帖。"""
+    c = ins_ctx['c']
+    tok, _ = _register(c, 'nb_owner_v727')
+    r = c.post('/api/notebooks', json={'title': '梯度下降实验', 'visibility': 'private',
+                                       'language': 'python'}, headers=_auth(tok))
+    assert r.status_code in (200, 201), r.get_json()
+    nb = r.get_json()
+    nid = nb['id']
+    c.post(f'/api/notebooks/{nid}/cells', json={'cell_type': 'code', 'source': 'print(1)'},
+           headers=_auth(tok))
+
+    r = c.post(f'/api/notebooks/{nid}/share', json={'target': 'post'}, headers=_auth(tok))
+    assert r.status_code == 201, r.get_json()
+    body = r.get_json()
+    assert body['visibility'] == 'public' and body['post_id']
+    r = c.post(f'/api/notebooks/{nid}/share', json={'target': 'post'}, headers=_auth(tok))
+    assert r.status_code == 200 and r.get_json().get('existed') is True
+    r = c.get(f'/api/notebooks/{nid}', headers=_auth(tok))
+    assert r.get_json()['visibility'] == 'public'
+
+
+def test_note_public_list_and_reshare_restores_public(ins_ctx):
+    """v7.27 后端补强：公开笔记列表只出公开项；重复发布会把被设回私有的资产重新公开。"""
+    c = ins_ctx['c']
+    tok, user = _register(c, 'note_pub_list_v727')
+    ids = []
+    for title, pub in (('公开笔记', True), ('私有笔记', False)):
+        r = c.post('/api/learning/notes', json={'title': title, 'content': f'{title}正文'},
+                   headers=_auth(tok))
+        assert r.status_code in (200, 201), r.get_json()
+        nid = r.get_json().get('id') or r.get_json().get('note', {}).get('id')
+        ids.append(nid)
+        if pub:
+            c.put(f'/api/learning/notes/{nid}/public', json={'is_public': True}, headers=_auth(tok))
+
+    # 他人视角：只看到公开的那篇
+    tok2, _ = _register(c, 'note_pub_reader_v727')
+    r = c.get(f"/api/learning/notes/user/{user['id']}", headers=_auth(tok2))
+    assert r.status_code == 200
+    titles = [x['title'] for x in r.get_json()['items']]
+    assert titles == ['公开笔记']
+
+    # 发布后再设回私有，重复发布会把它补回公开
+    c.post(f'/api/learning/notes/{ids[0]}/share', json={'target': 'post'}, headers=_auth(tok))
+    c.put(f'/api/learning/notes/{ids[0]}/public', json={'is_public': False}, headers=_auth(tok))
+    r = c.post(f'/api/learning/notes/{ids[0]}/share', json={'target': 'post'}, headers=_auth(tok))
+    assert r.status_code == 200 and r.get_json()['existed'] is True
+    assert r.get_json()['is_public'] is True
+    assert c.get(f'/api/learning/notes/{ids[0]}', headers=_auth(tok)).get_json()['is_public'] is True

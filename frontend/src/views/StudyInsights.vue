@@ -2,21 +2,25 @@
   <div class="insight-page">
     <div class="page-header">
       <div>
-        <h1 class="page-title">学习心得</h1>
-        <p class="page-subtitle">回望一段周期，把感悟与收获、心得与总结、反思创造写下来——笔记记的是知识，心得留的是方法</p>
+        <h1 class="page-title">{{ pageCopy.title }}</h1>
+        <p class="page-subtitle">{{ pageCopy.subtitle }}</p>
       </div>
       <div class="header-actions">
-        <el-button @click="openDraft">
+        <el-button v-if="!isPaper" @click="openDraft">
           <el-icon><MagicStick /></el-icon>&nbsp;AI 帮我起稿
         </el-button>
-        <el-button type="primary" @click="openEditor(null)">
-          <el-icon><Plus /></el-icon>&nbsp;写心得
+        <el-button @click="pickMd">
+          <el-icon><Upload /></el-icon>&nbsp;导入 .md
         </el-button>
+        <el-button type="primary" @click="openEditor(null)">
+          <el-icon><Plus /></el-icon>&nbsp;{{ pageCopy.newLabel }}
+        </el-button>
+        <input ref="mdInput" type="file" accept=".md,.markdown,text/markdown" hidden @change="importMd" />
       </div>
     </div>
 
     <div class="filter-bar">
-      <el-radio-group v-model="filterPeriod" @change="load">
+      <el-radio-group v-if="!isPaper" v-model="filterPeriod" @change="load">
         <el-radio-button v-for="t in periodTabs" :key="t.key" :value="t.key">
           {{ t.label }}<span class="tab-num">{{ t.count }}</span>
         </el-radio-button>
@@ -31,13 +35,13 @@
     </div>
 
     <!-- 失败态与空态分开：接口 404 / 服务没起时说「还没有心得」会把人引向错误方向 -->
-    <el-empty v-if="!loading && loadError" description="心得列表加载失败">
+    <el-empty v-if="!loading && loadError" :description="`${kindName}列表加载失败`">
       <p class="err-tip">{{ loadError }}</p>
       <el-button type="primary" @click="load">重试</el-button>
     </el-empty>
 
     <el-empty v-else-if="!loading && !items.length" :description="emptyText">
-      <el-button type="primary" @click="openEditor(null)">写第一篇心得</el-button>
+      <el-button type="primary" @click="openEditor(null)">{{ pageCopy.firstLabel }}</el-button>
     </el-empty>
 
     <div v-loading="loading" class="insight-grid">
@@ -47,13 +51,13 @@
           <el-tag v-if="i.is_public" size="small" type="success" effect="plain">已公开</el-tag>
           <el-tag v-else size="small" type="info" effect="plain">私有</el-tag>
         </div>
-        <div class="ins-period">
+        <div v-if="!isPaper" class="ins-period">
           <span class="per-label">{{ i.period_label }}</span>
           <span class="per-text">{{ i.period_text }}</span>
           <span v-if="i.source === 'ai_draft'" class="ai-chip">AI 起稿</span>
         </div>
         <div class="ins-sections">
-          <div v-for="(label, key) in SECTION_LABELS" :key="key" class="sec-line"
+          <div v-for="(label, key) in (i.section_labels || SECTION_LABELS)" :key="key" class="sec-line"
                :class="{ blank: !(i.previews || {})[key] }">
             <span class="sec-name">{{ label }}</span>
             <span class="sec-text">{{ (i.previews || {})[key] || '（未填写）' }}</span>
@@ -62,7 +66,7 @@
         <div class="ins-meta">
           <el-tag v-for="t in (i.tags || [])" :key="t" size="small" effect="plain">{{ t }}</el-tag>
           <span class="m-word">{{ i.word_count }} 字</span>
-          <span v-if="i.share_post_id" class="m-share" title="已分享到社区">🔗</span>
+          <span v-if="i.share_post_id || i.share_moment_id" class="m-share" title="已发布到社区">🔗</span>
           <span v-if="i.is_public" class="m-view">👁 {{ i.views }}</span>
           <span class="m-time">{{ fmtTime(i.updated_at) }}</span>
         </div>
@@ -72,29 +76,53 @@
     <el-pagination v-if="total > size" v-model:current-page="page" :page-size="size" :total="total"
                    layout="prev, pager, next" class="pager" @current-change="load" />
 
-    <!-- ══ 阅读视图：三段并列渲染，公开/分享/编辑都在这里 ══ -->
-    <el-dialog v-model="viewerVisible" :title="viewer.title || '心得'" width="800px" top="6vh">
-      <div v-loading="viewerLoading" class="viewer-body">
-        <div class="viewer-meta">
-          <el-tag size="small" effect="plain">{{ viewer.period_label }}</el-tag>
-          <span class="per-text">{{ viewer.period_text }}</span>
-          <el-tag v-for="t in (viewer.tags || [])" :key="t" size="small" type="info" effect="plain">{{ t }}</el-tag>
-          <span class="v-owner" v-if="viewer.owner">· {{ viewer.owner.username }}</span>
-          <span class="v-time">{{ fmtTime(viewer.updated_at) }}</span>
-        </div>
-        <div v-for="(label, key) in SECTION_LABELS" :key="key" class="v-section">
-          <div class="v-sec-head">
-            <span class="v-sec-title">{{ label }}</span>
-            <span v-if="!viewer[key]" class="v-sec-empty">这一段还没写</span>
+    <!-- ══ 阅读视图：三段并列渲染，公开/分享/编辑都在这里（窗口可拖拽缩放，正文可滚动） ══ -->
+    <el-dialog v-model="viewerVisible" :width="viewerSize.w + 'px'" :top="viewerSize.top + 'px'"
+               :fullscreen="viewerSize.full" :close-on-click-modal="false" :show-close="false"
+               draggable class="editor-dialog">
+      <template #header="{ close }">
+        <div class="ed-head">
+          <div class="ed-head-main">
+            <span class="ed-title">{{ viewer.title || kindName }}</span>
+            <span class="ed-sub">拖动右下角可调整窗口大小{{ viewerSize.full ? '（放大模式下已禁用）' : '' }}，正文可滚动阅读</span>
           </div>
-          <MdView :content="viewer[key] || ''" class="v-sec-body" />
+          <div class="ed-tools">
+            <el-button size="small" text @click="resetViewerSize">复位</el-button>
+            <el-button size="small" text @click="toggleViewerFull">
+              {{ viewerSize.full ? '还原' : '放大' }}
+            </el-button>
+            <el-button size="small" text @click="close">✕</el-button>
+          </div>
         </div>
-        <MaterialAttachments :items="viewer.attachments || []" class="v-attachments" />
-        <div v-if="isMine && viewer.share_post_id" class="v-shared">
-          <el-link type="primary" :underline="false" @click="goPost(viewer.share_post_id)">
-            已分享到社区中心，查看该帖
-          </el-link>
+      </template>
+      <div class="viewer-shell">
+        <div v-loading="viewerLoading" class="viewer-body viewer-scroll" :style="viewerBodyStyle">
+          <div class="viewer-meta">
+            <el-tag v-if="!isPaper" size="small" effect="plain">{{ viewer.period_label }}</el-tag>
+            <span v-if="!isPaper" class="per-text">{{ viewer.period_text }}</span>
+            <el-tag v-for="t in (viewer.tags || [])" :key="t" size="small" type="info" effect="plain">{{ t }}</el-tag>
+            <span class="v-owner" v-if="viewer.owner">· {{ viewer.owner.username }}</span>
+            <span class="v-time">{{ fmtTime(viewer.updated_at) }}</span>
+          </div>
+          <div v-for="(label, key) in (viewer.section_labels || SECTION_LABELS)" :key="key" class="v-section">
+            <div class="v-sec-head">
+              <span class="v-sec-title">{{ label }}</span>
+              <span v-if="!viewer[key]" class="v-sec-empty">这一段还没写</span>
+            </div>
+            <MdView :content="viewer[key] || ''" class="v-sec-body" />
+          </div>
+          <MaterialAttachments :items="viewer.attachments || []" class="v-attachments" />
+          <div v-if="isMine && (viewer.share_post_id || viewer.share_moment_id)" class="v-shared">
+            <el-link v-if="viewer.share_post_id" type="primary" :underline="false" @click="goPost(viewer.share_post_id)">
+              已分享到社区帖子，查看该帖
+            </el-link>
+            <el-link v-if="viewer.share_moment_id" type="primary" :underline="false" @click="goMoment(viewer.share_moment_id)">
+              已发布为社区动态，查看动态
+            </el-link>
+          </div>
         </div>
+        <span v-if="!viewerSize.full" class="dlg-grip" title="拖动调节窗口大小"
+              @mousedown.stop="startViewerGrip"></span>
       </div>
       <template #footer>
         <template v-if="isMine">
@@ -103,7 +131,8 @@
             <el-switch v-model="viewer.is_public" @change="togglePublic" />
             <span class="switch-label">公开给同学看</span>
           </span>
-          <el-button @click="shareToCommunity">分享到社区</el-button>
+          <el-button @click="exportMd">导出 .md</el-button>
+          <el-button @click="openShare">发布到社区</el-button>
           <el-button type="primary" @click="editFromViewer">编辑</el-button>
         </template>
         <el-button v-else @click="viewerVisible = false">关闭</el-button>
@@ -117,8 +146,8 @@
       <template #header="{ close }">
         <div class="ed-head">
           <div class="ed-head-main">
-            <span class="ed-title">{{ editor.id ? '编辑心得' : '写心得' }}</span>
-            <span class="ed-sub">按周期回看，三段各写一点就好，留空也能存</span>
+            <span class="ed-title">{{ editor.id ? `编辑${kindName}` : pageCopy.newLabel }}</span>
+            <span class="ed-sub">{{ isPaper ? '按论文结构逐段填写，留空的段落不会出现在导出文件里' : '按周期回看，三段各写一点就好，留空也能存' }}</span>
           </div>
           <div class="ed-tools">
             <el-button size="small" text @click="resetEditorSize">复位</el-button>
@@ -134,9 +163,9 @@
         <div class="editor-body" :style="editorBodyStyle">
           <el-form :model="editor" label-position="top" class="editor-form">
             <el-form-item label="标题">
-              <el-input v-model="editor.title" placeholder="留空会按周期自动起名" maxlength="200" show-word-limit />
+              <el-input v-model="editor.title" :placeholder="isPaper ? '留空会命名为「学术论文」' : '留空会按周期自动起名'" maxlength="200" show-word-limit />
             </el-form-item>
-            <div class="period-grid">
+            <div v-if="!isPaper" class="period-grid">
               <el-form-item label="周期类型">
                 <el-select v-model="editor.period_type" style="width: 100%">
                   <el-option v-for="(label, k) in PERIOD_LABELS" :key="k" :label="label" :value="k" />
@@ -150,7 +179,7 @@
                 <el-input v-model="editor.period_note" placeholder="可留空" maxlength="80" />
               </el-form-item>
             </div>
-            <p class="period-hint">
+            <p v-if="!isPaper" class="period-hint">
               {{ PERIOD_HINT[editor.period_type] || '按日/周/月不选日期时，自动取到最近的整周期' }}
             </p>
             <el-form-item label="标签">
@@ -175,8 +204,8 @@
             </div>
           </div>
 
-          <p class="tip">三段都允许留空，但至少写一段才能保存。</p>
-          <div v-if="pendingDraft" class="draft-ask">
+          <p class="tip">{{ isPaper ? '七段都允许留空，但至少写一段才能保存。' : '三段都允许留空，但至少写一段才能保存。' }}</p>
+          <div v-if="!isPaper && pendingDraft" class="draft-ask">
             <span class="draft-ask-text">
               本机还有一份 {{ fmtTime(new Date(pendingDraft.at).toISOString()) }} 没保存的内容（{{ pendingWords }} 字）
             </span>
@@ -195,7 +224,7 @@
             {{ editorSize.full ? '放大模式，点“还原”可继续拖拽缩放' : '拖动右下角可调窗口大小' }}</span></span>
           <div>
             <el-button @click="editorVisible = false">取消</el-button>
-            <el-button type="primary" :loading="saving" @click="save">保存心得</el-button>
+            <el-button type="primary" :loading="saving" @click="save">{{ isPaper ? '保存论文' : '保存心得' }}</el-button>
           </div>
         </div>
       </template>
@@ -221,14 +250,45 @@
         <el-button type="primary" :loading="draftLoading" @click="runDraft">生成初稿</el-button>
       </template>
     </el-dialog>
+
+    <!-- ══ 发布到社区：帖子与微博动态二选一（发布即公开；已发过的通道置灰） ══ -->
+    <el-dialog v-model="shareVisible" title="发布到社区" width="440px"
+               :close-on-click-modal="false" :close-on-press-escape="!sharing">
+      <template v-if="!shareBlocked">
+        <el-radio-group v-model="shareTarget" class="share-targets">
+          <el-radio value="post" :disabled="!canSharePost">
+            社区帖子（经验 / 资源区，可被检索与回复）{{ canSharePost ? '' : ' · 已发布' }}
+          </el-radio>
+          <el-radio value="moment" :disabled="!canShareMoment">
+            微博动态（动态流，适合短阅读与转发）{{ canShareMoment ? '' : ' · 已发布' }}
+          </el-radio>
+        </el-radio-group>
+        <div class="share-row">
+          <el-switch v-model="shareAnonymous" />
+          <span class="share-label">匿名发布</span>
+        </div>
+        <p class="tip">发布后会同时把这篇{{ kindName }}设为公开，同学可在你的主页看到。</p>
+      </template>
+      <div v-else class="share-done">
+        <p class="share-done-text">这篇{{ kindName }}已发布到社区：</p>
+        <el-link v-if="viewer.share_post_id" type="primary" :underline="false"
+                 @click="goPost(viewer.share_post_id)">查看社区帖子</el-link>
+        <el-link v-if="viewer.share_moment_id" type="primary" :underline="false"
+                 @click="goMoment(viewer.share_moment_id)">查看微博动态</el-link>
+      </div>
+      <template #footer>
+        <el-button :disabled="sharing" @click="shareVisible = false">取消</el-button>
+        <el-button v-if="!shareBlocked" type="primary" :loading="sharing" @click="doShare">发布</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
 <script setup>
 import { ref, reactive, computed, watch, onMounted } from 'vue'
-import { useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { Search, Plus, MagicStick } from '@element-plus/icons-vue'
+import { Search, Plus, MagicStick, Upload } from '@element-plus/icons-vue'
 import request from '../utils/request'
 import { errTip } from '../utils/errs'
 import { useDialogSize } from '../utils/dialogSize'
@@ -240,15 +300,49 @@ import { useAuthStore } from '../stores/auth'
 
 const auth = useAuthStore()
 const router = useRouter()
+const route = useRoute()
 
+// 同一组件承载两种成果：路由 meta 决定 kind，/learning/papers 即论文页
+const kind = computed(() => (route.meta.insightKind === 'paper' ? 'paper' : 'insight'))
+const isPaper = computed(() => kind.value === 'paper')
+const kindName = computed(() => (isPaper.value ? '学术论文' : '学习心得'))
+const pageCopy = computed(() => (isPaper.value
+  ? {
+      title: '学术论文',
+      subtitle: '按摘要、关键词、引言、方法、结果、结论、参考文献七段组织——同一套 Markdown、附件与发布能力',
+      newLabel: '写论文',
+      firstLabel: '写第一篇论文',
+    }
+  : {
+      title: '学习心得',
+      subtitle: '回望一段周期，把感悟与收获、心得与总结、反思创造写下来——笔记记的是知识，心得留的是方法',
+      newLabel: '写心得',
+      firstLabel: '写第一篇心得',
+    }))
+
+const INSIGHT_SECTION_LABELS = { gains: '学习感悟与收获', summary: '我的心得与总结', reflection: '反思创造' }
+const PAPER_SECTION_LABELS = {
+  abstract: '摘要', keywords: '关键词', intro: '引言', method: '研究方法',
+  result: '结果与分析', conclusion: '讨论与结论', references: '参考文献',
+}
 // 段名与周期名以后端为单一来源，本地这份只做兜底（首帧不至于空标题）
-const SECTION_LABELS = ref({ gains: '学习感悟与收获', summary: '我的心得与总结', reflection: '反思创造' })
+const SECTION_LABELS = ref(isPaper.value ? { ...PAPER_SECTION_LABELS } : { ...INSIGHT_SECTION_LABELS })
 const PERIOD_LABELS = ref({ day: '按日', week: '按周', month: '按月', stage: '阶段', custom: '自定义' })
-const SECTION_HINT = {
+const INSIGHT_HINT = {
   gains: '这段周期真实学到了什么？尽量落到具体的一件事、一个方法上',
   summary: '把这段周期概括成能回看的结论：做到了什么、还欠什么',
   reflection: '下一步可执行的动作与创造：拆题、编口诀、给同学讲、自己出题……',
 }
+const PAPER_HINT = {
+  abstract: '用 3-5 句话说明研究问题、方法与主要结论',
+  keywords: '3-6 个关键词，用顿号或逗号分隔',
+  intro: '研究背景、问题意义与已有研究的不足',
+  method: '研究对象、数据来源、方法与具体步骤',
+  result: '实测数据、对比结果与关键发现',
+  conclusion: '结论、局限与后续可继续做的事',
+  references: '按「作者. 题名. 来源. 年份」逐条列出',
+}
+const SECTION_HINT = computed(() => (isPaper.value ? PAPER_HINT : INSIGHT_HINT))
 const PERIOD_HINT = {
   day: '按日：不选日期就是今天',
   week: '按周：不选日期就是最近 7 天（含今天）',
@@ -271,14 +365,15 @@ const tabs = ref({})
 
 const periodTabs = computed(() => {
   const rows = [{ key: 'all', label: '全部', count: tabs.value.all || 0 }]
+  if (isPaper.value) return rows
   for (const [k, label] of Object.entries(PERIOD_LABELS.value)) {
     rows.push({ key: k, label, count: tabs.value[k] || 0 })
   }
   return rows.filter(r => r.key === 'all' || r.count)
 })
-const emptyText = computed(() => filterPeriod.value === 'all' && !q.value
-  ? '还没有心得：写完一段时间的学习，回来复盘三段吧'
-  : '这个筛选下暂无心得')
+const emptyText = computed(() => (filterPeriod.value === 'all' && !q.value
+  ? `还没有${kindName.value}：${isPaper.value ? '按论文结构写下第一篇吧' : '写完一段时间的学习，回来复盘三段吧'}`
+  : `这个筛选下暂无${kindName.value}`))
 
 function fmtTime(iso) {
   if (!iso) return ''
@@ -290,8 +385,8 @@ function fmtTime(iso) {
 async function load() {
   loading.value = true
   try {
-    const params = { page: page.value, size: size.value }
-    if (filterPeriod.value !== 'all') params.period = filterPeriod.value
+    const params = { page: page.value, size: size.value, kind: kind.value }
+    if (!isPaper.value && filterPeriod.value !== 'all') params.period = filterPeriod.value
     if (filterTag.value) params.tag = filterTag.value
     if (q.value.trim()) params.q = q.value.trim()
     const res = await request.get('/api/learning/insights', { params })
@@ -314,6 +409,16 @@ async function load() {
   loading.value = false
 }
 onMounted(load)
+
+// 同组件在两个路由间复用：切到论文页时重置筛选与段名，再按新 kind 拉一次
+watch(kind, (k) => {
+  SECTION_LABELS.value = k === 'paper' ? { ...PAPER_SECTION_LABELS } : { ...INSIGHT_SECTION_LABELS }
+  filterPeriod.value = 'all'
+  filterTag.value = ''
+  q.value = ''
+  page.value = 1
+  load()
+})
 
 // ── 阅读 ──
 const viewerVisible = ref(false)
@@ -343,6 +448,10 @@ function goPost(pid) {
   router.push(`/community/${pid}`)
 }
 
+function goMoment(mid) {
+  router.push(`/community/moments/${mid}`)
+}
+
 async function togglePublic(on) {
   try {
     const res = await request.put(`/api/learning/insights/${viewer.value.id}/public`,
@@ -355,19 +464,87 @@ async function togglePublic(on) {
   }
 }
 
-async function shareToCommunity() {
+// ── 发布到社区：帖子 / 动态二选一，发布即公开；已发过的通道置灰 ──
+const shareVisible = ref(false)
+const sharing = ref(false)
+const shareTarget = ref('post')
+const shareAnonymous = ref(true)
+const canSharePost = computed(() => !viewer.value.share_post_id)
+const canShareMoment = computed(() => !viewer.value.share_moment_id)
+const shareBlocked = computed(() => !canSharePost.value && !canShareMoment.value)
+
+function openShare() {
+  // 默认落在还没发过的通道；两条都发过则直接展示回链
+  shareTarget.value = canSharePost.value ? 'post' : 'moment'
+  shareAnonymous.value = true
+  shareVisible.value = true
+}
+
+async function doShare() {
+  if (shareBlocked.value) return
+  if (shareTarget.value === 'post' && !canSharePost.value) shareTarget.value = 'moment'
+  if (shareTarget.value === 'moment' && !canShareMoment.value) shareTarget.value = 'post'
+  sharing.value = true
   try {
-    const res = await request.post(`/api/learning/insights/${viewer.value.id}/share`, {})
-    ElMessage.success(res.data.existed ? '这篇心得已经分享过了' : '已分享到社区中心')
-    viewer.value.share_post_id = res.data.post_id
-    viewer.value.is_public = true       // 分享即公开
+    const res = await request.post(`/api/learning/insights/${viewer.value.id}/share`,
+      { target: shareTarget.value, anonymous: shareAnonymous.value })
+    if (res.data.existed) {
+      ElMessage.success('这篇内容已经发布过了')
+    } else {
+      ElMessage.success(shareTarget.value === 'moment' ? '已发布为社区动态' : '已分享到社区中心')
+    }
+    if (res.data.post_id) viewer.value.share_post_id = res.data.post_id
+    if (res.data.moment_id) viewer.value.share_moment_id = res.data.moment_id
+    viewer.value.is_public = true       // 发布即公开
+    shareVisible.value = false
     await load()
   } catch (e) { /* 拦截器已提示 */ }
+  sharing.value = false
+}
+
+// ── Markdown 导出 / 导入 ──
+async function exportMd() {
+  try {
+    const res = await request.get(`/api/learning/insights/${viewer.value.id}/export.md`,
+      { responseType: 'blob' })
+    const url = URL.createObjectURL(res.data)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = `${(viewer.value.title || kindName.value).replace(/[\\/:*?"<>|]/g, '_')}.md`
+    document.body.appendChild(a)
+    a.click()
+    a.remove()
+    URL.revokeObjectURL(url)
+    ElMessage.success('已导出 Markdown 文件')
+  } catch (e) { /* 拦截器已提示 */ }
+}
+
+const mdInput = ref(null)
+
+function pickMd() {
+  mdInput.value?.click()
+}
+
+async function importMd(e) {
+  const file = e.target.files?.[0]
+  e.target.value = ''                 // 允许连续导入同一个文件
+  if (!file) return
+  if (file.size > 1024 * 1024) {
+    ElMessage.warning('Markdown 文件请控制在 1MB 以内')
+    return
+  }
+  try {
+    const content = await file.text()
+    const res = await request.post('/api/learning/insights/import', { content, kind: kind.value })
+    ElMessage.success(res.data.message || '已导入')
+    page.value = 1
+    await load()
+  } catch (err) { /* 拦截器已提示 */ }
 }
 
 async function removeInsight() {
   try {
-    await ElMessageBox.confirm('确定删除这篇心得？已分享的社区帖不会跟着删除，需要的话请到帖子里删。', '确认')
+    await ElMessageBox.confirm(`确定删除这篇${kindName.value}？已发布到社区的内容不会跟着删除，需要的话请到社区里删。`, '确认')
   } catch (e) { return }
   await request.delete(`/api/learning/insights/${viewer.value.id}`)
   clearDraft(viewer.value.id)      // 顺手清掉这篇的本地暂存，免得留下没有主人的键
@@ -381,20 +558,27 @@ const editorVisible = ref(false)
 const saving = ref(false)
 const editor = reactive({
   id: null, title: '', period_type: 'week', range: null, period_note: '',
-  tags: [], gains: '', summary: '', reflection: '', source: 'manual',
-  attachments: [],
+  tags: [], source: 'manual', attachments: [],
+  gains: '', summary: '', reflection: '',
+  abstract: '', keywords: '', intro: '', method: '', result: '', conclusion: '', references: '',
 })
 
-// 底部实时字数：三段合并计数（不计空白），让「写了多少」不用自己数
+// 底部实时字数：当前形态所有段落合并计数（不计空白），让「写了多少」不用自己数
 const editorWords = computed(() =>
-  [editor.gains, editor.summary, editor.reflection]
-    .join('').replace(/\s/g, '').length)
+  Object.keys(SECTION_LABELS.value)
+    .map(k => editor[k] || '').join('').replace(/\s/g, '').length)
 
 // 弹窗尺寸偏好：居中弹窗 + 右下角拖拽改宽高 + 放大/还原，记在本机
 const {
   size: editorSize, bodyStyle: editorBodyStyle,
   startGrip, toggleFull: toggleEditorFull, reset: resetEditorSize,
 } = useDialogSize('insight_editor_size', { w: 900, h: 600 })
+
+// 阅读视图同一套尺寸能力：只读时也希望能拖大窗口、通读三段长文
+const {
+  size: viewerSize, bodyStyle: viewerBodyStyle,
+  startGrip: startViewerGrip, toggleFull: toggleViewerFull, reset: resetViewerSize,
+} = useDialogSize('insight_viewer_size', { w: 900, h: 640 })
 
 // ── 本机暂存（v7.20）──
 // AI 起的稿子当时没点保存就找不回来了：服务端只在校验通过后才写 study_insight，
@@ -428,7 +612,7 @@ function hasWords(d) {
 // 下次再打开就弹横幅骗人说有份没保存的内容。
 let editorBaseline = ''
 function wordsSnapshot() {
-  return [editor.gains, editor.summary, editor.reflection].join('\u0001')
+  return Object.keys(SECTION_LABELS.value).map(k => editor[k] || '').join('\u0001')
 }
 
 function readDraft(id) {
@@ -443,6 +627,7 @@ function clearDraft(id) {
 }
 
 function writeDraft() {
+  if (isPaper.value) return        // 论文段落多，暂存只服务于心得＋AI 初稿这条线
   if (pendingDraft.value) return
   const p = draftPayload()
   if (!hasWords(p)) { clearDraft(); draftState.value = ''; return }
@@ -515,31 +700,33 @@ function openEditor(i, opts = {}) {
   editor.period_note = i ? (i.period_note || '') : ''
   editor.tags = i ? [...(i.tags || [])] : []
   editor.attachments = i ? [...(i.attachments || [])] : []
-  editor.gains = i ? (i.gains || '') : ''
-  editor.summary = i ? (i.summary || '') : ''
-  editor.reflection = i ? (i.reflection || '') : ''
+  // 先清空两种形态的全部段落，避免从论文页切回心得页时残留上一份内容
+  const allKeys = new Set([...Object.keys(INSIGHT_SECTION_LABELS), ...Object.keys(PAPER_SECTION_LABELS)])
+  for (const key of allKeys) editor[key] = i ? (i[key] || '') : ''
   editorBaseline = wordsSnapshot()
   draftState.value = ''
   clearTimeout(draftTimer)
   editorVisible.value = true
-  // AI 起稿马上要往这三段里灌新内容，横幅这时只会自相矛盾（覆盖与否由 runDraft 自己问过）
-  if (opts.skipDraft) { pendingDraft.value = null; return }
+  // 论文段多且不走本机暂存；AI 起稿也会马上灌内容，横幅这时只会自相矛盾
+  if (isPaper.value || opts.skipDraft) { pendingDraft.value = null; return }
   showPendingDraft(editor.id)
 }
 
 async function save() {
-  if (!(editor.gains.trim() || editor.summary.trim() || editor.reflection.trim())) {
-    ElMessage.warning('三段里至少要填写一段')
+  const keys = Object.keys(SECTION_LABELS.value)
+  if (!keys.some(k => String(editor[k] || '').trim())) {
+    ElMessage.warning(isPaper.value ? '七段里至少要填写一段' : '三段里至少要填写一段')
     return
   }
   saving.value = true
   const payload = {
+    kind: kind.value,
     title: editor.title.trim(), period_type: editor.period_type,
     period_start: editor.range?.[0] || null, period_end: editor.range?.[1] || null,
     period_note: editor.period_note.trim() || null, tags: editor.tags,
-    gains: editor.gains, summary: editor.summary, reflection: editor.reflection,
     attachments: editor.attachments || [],
   }
+  for (const key of keys) payload[key] = editor[key] || ''
   try {
     if (editor.id) {
       await request.put(`/api/learning/insights/${editor.id}`, payload)
@@ -550,7 +737,7 @@ async function save() {
     // 保存成功才清暂存：失败时用户写的字比什么都金贵
     clearDraft(editor.id)
     draftState.value = ''
-    ElMessage.success('心得已保存')
+    ElMessage.success(isPaper.value ? '论文已保存' : '心得已保存')
     editorVisible.value = false
     await load()
   } catch (e) { /* 拦截器已提示 */ }
@@ -640,7 +827,17 @@ async function runDraft() {
 .m-time { margin-left: auto; }
 .pager { margin-top: 18px; justify-content: center; }
 
+.viewer-shell { position: relative; }
 .viewer-body { display: flex; flex-direction: column; gap: 12px; }
+/* 阅读区滚动条：加宽并常显配色，三段长文浏览时更容易发现可滚动 */
+.viewer-scroll::-webkit-scrollbar { width: 10px; }
+.viewer-scroll::-webkit-scrollbar-track { background: transparent; }
+.viewer-scroll::-webkit-scrollbar-thumb {
+  background: rgba(139, 92, 246, 0.35); border-radius: 6px; border: 2px solid transparent;
+  background-clip: padding-box;
+}
+.viewer-scroll::-webkit-scrollbar-thumb:hover { background: rgba(139, 92, 246, 0.6); background-clip: padding-box; }
+.viewer-scroll { scrollbar-width: thin; scrollbar-color: rgba(139, 92, 246, 0.45) transparent; }
 .viewer-meta { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; font-size: 12px; color: var(--text-muted); }
 .v-time { margin-left: auto; }
 .v-section { border: 1px solid var(--border-color); border-radius: 10px; padding: 12px 14px; }
@@ -692,4 +889,10 @@ async function runDraft() {
   border-radius: 8px; padding: 8px 10px;
 }
 .draft-ask-text { font-size: 12px; color: #0e7490; flex: 1; min-width: 180px; }
+
+.share-targets { display: flex; flex-direction: column; gap: 10px; align-items: flex-start; margin-bottom: 14px; }
+.share-row { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
+.share-label { font-size: 13px; color: var(--text-muted); }
+.share-done { display: flex; flex-direction: column; gap: 8px; }
+.share-done-text { margin: 0; font-size: 13px; color: var(--text-primary); }
 </style>

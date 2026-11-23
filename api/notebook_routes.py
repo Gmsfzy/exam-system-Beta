@@ -15,9 +15,10 @@ import re
 from database import db
 from database.models import (Notebook, NotebookCell, CELL_TYPE_LABELS,
                              NOTEBOOK_VISIBILITY_LABELS, NOTEBOOK_CTX_LABELS)
-from utils.security import limiter, verify_token
+from utils.security import limiter, verify_token, RateLimitConfig
 from utils.timeutil import utcnow
 from utils.logger import logger
+from utils.notify import create_notification
 from utils.kernel import kernel_manager, run_cell, resolve_backend, interrupt_cell
 from utils.ipynb import notebook_to_ipynb, ipynb_to_cells
 from utils.cell_runner import (SUPPORTED_LANGUAGES, is_oneshot,
@@ -292,6 +293,113 @@ def api_notebook_fork(nid):
                                     source=c.source, language=c.language))
     db.session.commit()
     return jsonify(nb.to_dict(with_cells=True)), 201
+
+
+def _notebook_markdown(nb):
+    """把 notebook 渲染成可发社区的 Markdown：markdown 单元原样、代码单元加围栏。"""
+    parts = [f'# {nb.title}', '']
+    if nb.description:
+        parts += [nb.description.strip(), '']
+    for c in nb.cells.order_by(NotebookCell.order_num).all():
+        src = (c.source or '').strip()
+        if not src:
+            continue
+        if c.cell_type == 'markdown':
+            parts += [src, '']
+        else:
+            parts += [f'```{c.language or nb.language}', src, '```', '']
+    return '\n'.join(parts).strip()
+
+
+def _notify_share(user_id, title, content, related_type, related_id):
+    """发布成功的站内通知：旁路逻辑，写挂只记日志，不影响发布结果。"""
+    try:
+        create_notification(user_id, title, content, type='success',
+                            related_type=related_type, related_id=related_id)
+    except Exception:
+        db.session.rollback()
+        logger.exception('[notebook] 发布通知创建失败 related=%s:%s', related_type, related_id)
+
+
+@api_notebook_bp.route('/notebooks/<int:nid>/share', methods=['POST'])
+@limiter.limit(RateLimitConfig.DATA_WRITE)
+def api_notebook_share(nid):
+    """把笔记本发布到社区（帖子或动态二选一）：发布即公开，按回链 id 幂等。"""
+    user, nb, err = _get_own_notebook(nid)
+    if err:
+        return err
+    body = _notebook_markdown(nb)
+    if not body:
+        return jsonify({'message': '空笔记本先写点内容再发布'}), 400
+    data = request.get_json(silent=True) or {}
+    target = (data.get('target') or 'post').strip()
+    if target not in ('post', 'moment'):
+        return jsonify({'message': '分享目标只能是 post（社区帖子）或 moment（微博动态）'}), 400
+    anonymous = bool(data.get('anonymous'))
+
+    if target == 'moment':
+        from database.models import CommunityMoment
+        if nb.share_moment_id:
+            alive = db.session.get(CommunityMoment, nb.share_moment_id)
+            if alive is not None and not alive.deleted:
+                if nb.visibility != 'public':
+                    nb.visibility = 'public'
+                    db.session.commit()
+                return jsonify({'message': '这个笔记本已经发过动态了', 'moment_id': alive.id,
+                                'existed': True, 'visibility': nb.visibility}), 200
+            nb.share_moment_id = None
+        anon_index = None
+        if anonymous:
+            from sqlalchemy import func as _func
+            max_idx = db.session.query(_func.max(CommunityMoment.anon_index)).filter(
+                CommunityMoment.author_id == user.id,
+                CommunityMoment.is_anonymous == True,  # noqa: E712
+            ).scalar()
+            anon_index = (max_idx or 0) + 1
+        plain = re.sub(r'```.*?```', '', body, flags=re.S)
+        plain = re.sub(r'^[#>\s]+', '', plain, flags=re.M)
+        plain = re.sub(r'\s+', ' ', plain).strip()[:500]
+        moment = CommunityMoment(
+            author_id=user.id, content=plain or nb.title, long_body=body[:20000],
+            is_long=True, visibility='public', is_anonymous=anonymous,
+            anon_index=anon_index,
+        )
+        db.session.add(moment)
+        db.session.flush()
+        nb.visibility = 'public'
+        nb.share_moment_id = moment.id
+        db.session.commit()
+        _notify_share(user.id, '笔记本已发布到社区动态',
+                      f'「{nb.title}」已发布为社区动态。', 'community_moment', moment.id)
+        return jsonify({'message': '已发布到社区动态', 'moment_id': moment.id,
+                        'visibility': nb.visibility, 'target': 'moment'}), 201
+
+    if nb.share_post_id:
+        from database.models import CommunityPost
+        alive = db.session.get(CommunityPost, nb.share_post_id)
+        if alive is not None and not alive.deleted:
+            if nb.visibility != 'public':
+                nb.visibility = 'public'
+                db.session.commit()
+            return jsonify({'message': '这个笔记本已经分享过了', 'post_id': alive.id,
+                            'existed': True, 'visibility': nb.visibility}), 200
+        nb.share_post_id = None
+    from utils.community_bridge import sync_to_community
+    post = sync_to_community(
+        actor_id=user.id,
+        category='resource',
+        title=f'[代码笔记本] {nb.title}'[:100],
+        content=body,
+        tags=[nb.language],
+        anonymous=anonymous,
+    )
+    nb.visibility = 'public'
+    nb.share_post_id = post.id
+    db.session.commit()
+    _notify_share(user.id, '笔记本已分享到社区',
+                  f'「{nb.title}」已发布为社区帖子。', 'community_post', post.id)
+    return jsonify({'message': '已分享到社区中心', 'post_id': post.id,
+                    'visibility': nb.visibility, 'target': 'post'}), 201
 
 
 # ── cell CRUD / 排序 ─────────────────────────────────────────────

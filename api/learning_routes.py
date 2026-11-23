@@ -13,6 +13,7 @@ import time
 import uuid
 from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
+from urllib.parse import quote
 
 from flask import Blueprint, request, jsonify, Response, stream_with_context, send_from_directory
 from sqlalchemy import func, or_
@@ -33,6 +34,7 @@ from database.models import (
     UserCertificate, CERT_CATEGORY_LABELS, CERT_VERIFY_LABELS,
     CertificateDisplay, StudyInsight, CERT_KIND_LABELS,
     INSIGHT_SECTION_LABELS, INSIGHT_PERIOD_LABELS,
+    PAPER_SECTION_LABELS, INSIGHT_KIND_LABELS,
     AiChatConversation, AiChatMessage, FocusSession, StudyNote, ExplainCard,
     StudyFolder, StudyMaterial, MaterialFavorite, MaterialReport, UserFollow,
     AiUsageLog, AiQuota, Notebook, AiAskRecord,
@@ -4696,10 +4698,45 @@ def _insight_period_text(i):
     return text or INSIGHT_PERIOD_LABELS.get(i.period_type, i.period_type)
 
 
+def _kind_labels(kind):
+    """成果形态 → 段名表。论文七段、心得三段，其余一律按心得兜底。"""
+    return PAPER_SECTION_LABELS if kind == 'paper' else INSIGHT_SECTION_LABELS
+
+
+def _insight_sections(i):
+    """按 kind 取段内容：心得读三列，论文读 paper_json（缺失的键补空串）。"""
+    if (i.kind or 'insight') == 'paper':
+        raw = i.paper_json if isinstance(i.paper_json, dict) else {}
+        return {k: str(raw.get(k) or '') for k in PAPER_SECTION_LABELS}
+    return {k: getattr(i, k) or '' for k in INSIGHT_SECTION_LABELS}
+
+
+def _clean_paper_sections(data):
+    """论文七段清洗：逐段限长，全空拒存；关键词只收敛长度，不强制格式。"""
+    sections = {}
+    for key, label in PAPER_SECTION_LABELS.items():
+        text = str(data.get(key) or '').strip()
+        if len(text) > _INSIGHT_SECTION_MAX:
+            raise ValueError(f'{label} 过长（单段上限 {len(text)} 字，'
+                             f'限 {_INSIGHT_SECTION_MAX} 字）')
+        sections[key] = text
+    if not any(sections.values()):
+        raise ValueError('论文各段里至少要填写一段')
+    return sections
+
+
 def _insight_to_dict(i, with_content=True):
-    """心得序列化：列表只给三段前 60 字预览 + 字数，详情给全文与关联的计划/知识点。"""
+    """成果序列化：列表给各段前 60 字预览 + 字数，详情给全文与关联的计划/知识点。
+
+    v7.26 起同一张表承载心得与论文，段名与段内容都按 kind 分流，
+    前端只照 section_labels 遍历，不必为两种形态写两套模板。
+    """
+    kind = i.kind or 'insight'
+    labels = _kind_labels(kind)
+    sections = _insight_sections(i)
     d = {
         'id': i.id, 'title': i.title,
+        'kind': kind, 'kind_label': INSIGHT_KIND_LABELS.get(kind, kind),
         'period_type': i.period_type,
         'period_label': INSIGHT_PERIOD_LABELS.get(i.period_type, i.period_type),
         'period_start': iso_local(i.period_start), 'period_end': iso_local(i.period_end),
@@ -4711,17 +4748,17 @@ def _insight_to_dict(i, with_content=True):
         'plan_id': i.plan_id, 'knowledge_point_id': i.knowledge_point_id,
         'is_public': bool(i.is_public), 'views': int(i.views or 0),
         'share_post_id': i.share_post_id,
+        'share_moment_id': i.share_moment_id,
+        'section_labels': labels,
         'created_at': iso_local(i.created_at), 'updated_at': iso_local(i.updated_at),
-        'word_count': sum(len(getattr(i, k) or '') for k in INSIGHT_SECTION_LABELS),
+        'word_count': sum(len(v) for v in sections.values()),
     }
-    for key in INSIGHT_SECTION_LABELS:
-        text = getattr(i, key) or ''
+    for key, text in sections.items():
         if with_content:
             d[key] = text
         else:
             d.setdefault('previews', {})[key] = text[:60]
     if with_content:
-        d['section_labels'] = INSIGHT_SECTION_LABELS
         d['plan_title'] = i.plan.title if i.plan else None
         d['kp_name'] = i.knowledge_point.name if i.knowledge_point else None
     return d
@@ -4831,10 +4868,18 @@ def _insight_facts(user_id, days=7):
 
 @api_learning_bp.route('/learning/insights', methods=['GET'])
 def api_insight_list():
-    """我的心得列表：按周期/标签/关键词筛选，返回三段预览与各周期计数（不随筛选变）。"""
+    """成果列表：按 kind（心得/论文）/周期/标签/关键词筛选，返回各段预览与计数。
+
+    v7.26 起同一端点承载两种形态：kind 默认 insight，论文不按周期聚合，
+    tabs 只留一个「全部」，免得前端为两类成果各写一套筛选条。
+    """
     user = verify_token()
     if not user:
         return jsonify({'message': '未登录'}), 401
+    kind = (request.args.get('kind') or 'insight').strip()
+    if kind not in INSIGHT_KIND_LABELS:
+        kind = 'insight'
+    labels = _kind_labels(kind)
     period = (request.args.get('period') or '').strip()
     tag = (request.args.get('tag') or '').strip()
     q = (request.args.get('q') or '').strip()
@@ -4844,31 +4889,34 @@ def api_insight_list():
     except (TypeError, ValueError):
         page, size = 1, 10
 
-    rows = StudyInsight.query.filter_by(user_id=user.id).order_by(
-        StudyInsight.updated_at.desc()).all()
-    tabs = {k: 0 for k in INSIGHT_PERIOD_LABELS}
-    for r in rows:
-        tabs[r.period_type] = tabs.get(r.period_type, 0) + 1
-    tabs['all'] = len(rows)
+    rows = (StudyInsight.query.filter_by(user_id=user.id, kind=kind)
+            .order_by(StudyInsight.updated_at.desc()).all())
+    if kind == 'paper':
+        tabs = {'all': len(rows)}
+    else:
+        tabs = {k: 0 for k in INSIGHT_PERIOD_LABELS}
+        for r in rows:
+            tabs[r.period_type] = tabs.get(r.period_type, 0) + 1
+        tabs['all'] = len(rows)
 
     items = []
     for r in rows:
-        if period and period != 'all' and r.period_type != period:
+        if kind != 'paper' and period and period != 'all' and r.period_type != period:
             continue
         if tag and tag not in (r.tags or []):
             continue
         if q:
             hay = ' '.join([r.title, _insight_period_text(r), ' '.join(r.tags or [])]
-                           + [getattr(r, k) or '' for k in INSIGHT_SECTION_LABELS])
+                           + list(_insight_sections(r).values()))
             if q.lower() not in hay.lower():
                 continue
         items.append(_insight_to_dict(r, with_content=False))
     total = len(items)
     start = (page - 1) * size
     return jsonify({'items': items[start:start + size], 'total': total, 'page': page,
-                    'size': size, 'tabs': tabs,
+                    'size': size, 'kind': kind, 'tabs': tabs,
                     'period_labels': INSIGHT_PERIOD_LABELS,
-                    'section_labels': INSIGHT_SECTION_LABELS})
+                    'section_labels': labels})
 
 
 @api_learning_bp.route('/learning/insights', methods=['POST'])
@@ -4879,9 +4927,13 @@ def api_insight_create():
     if not user:
         return jsonify({'message': '未登录'}), 401
     data = request.get_json(silent=True) or {}
+    kind = (data.get('kind') or 'insight').strip()
+    if kind not in INSIGHT_KIND_LABELS:
+        return jsonify({'message': '成果类型只能是 insight（心得）或 paper（论文）'}), 400
     period_type = (data.get('period_type') or 'week').strip()
     try:
-        sections = _clean_insight_sections(data)
+        sections = _clean_paper_sections(data) if kind == 'paper' \
+            else _clean_insight_sections(data)
         s, e, note = _insight_range(period_type, data.get('period_start'),
                                     data.get('period_end'), data.get('period_note'))
     except ValueError as err:
@@ -4890,19 +4942,23 @@ def api_insight_create():
     if raw_title and len(raw_title) > _INSIGHT_TITLE_MAX:
         return jsonify({'message': f'心得标题长度不能超过 {_INSIGHT_TITLE_MAX} 字符'}), 400
     i = StudyInsight(
-        user_id=user.id,
-        title=raw_title or f'{INSIGHT_PERIOD_LABELS[period_type]}学习心得',
+        user_id=user.id, kind=kind,
+        title=raw_title or (f'{INSIGHT_PERIOD_LABELS[period_type]}学习心得'
+                            if kind == 'insight' else '学术论文'),
         period_type=period_type, period_start=s, period_end=e, period_note=note,
         tags=_clean_insight_tags(data.get('tags')),
         attachment_json=_normalize_attachments(data.get('attachments')) or None,
         plan_id=data.get('plan_id') or None,
         knowledge_point_id=data.get('knowledge_point_id') or None,
         source='ai_draft' if data.get('source') == 'ai_draft' else 'manual',
-        is_public=False, views=0, **sections,
+        is_public=False, views=0,
+        paper_json=sections if kind == 'paper' else None,
+        **(sections if kind == 'insight' else {}),
     )
     db.session.add(i)
     db.session.commit()
-    return jsonify({'message': '心得已保存', 'insight': _insight_to_dict(i)}), 201
+    return jsonify({'message': '论文已保存' if kind == 'paper' else '心得已保存',
+                    'insight': _insight_to_dict(i)}), 201
 
 
 @api_learning_bp.route('/learning/insights/ai-draft', methods=['POST'])
@@ -4957,8 +5013,7 @@ def api_insight_user_public(uid):
             .order_by(StudyInsight.updated_at.desc()).limit(50).all())
     owner = db.session.get(User, uid)
     return jsonify({'items': [_insight_to_dict(r, with_content=False) for r in rows],
-                    'username': owner.username if owner else None,
-                    'section_labels': INSIGHT_SECTION_LABELS})
+                    'username': owner.username if owner else None})
 
 
 @api_learning_bp.route('/learning/insights/<int:iid>', methods=['GET'])
@@ -4998,10 +5053,15 @@ def api_insight_update(iid):
     if not i or i.user_id != user.id:
         return jsonify({'message': '心得不存在'}), 404
     data = request.get_json(silent=True) or {}
+    kind = i.kind or 'insight'
     period_type = (data.get('period_type') or i.period_type).strip()
     try:
-        sections = _clean_insight_sections(data) if any(
-            k in data for k in INSIGHT_SECTION_LABELS) else None
+        if kind == 'paper':
+            sections = _clean_paper_sections(data) if any(
+                k in data for k in PAPER_SECTION_LABELS) else None
+        else:
+            sections = _clean_insight_sections(data) if any(
+                k in data for k in INSIGHT_SECTION_LABELS) else None
         s, e, note = _insight_range(period_type, data.get('period_start') or (i.period_start and iso_local(i.period_start)),
                                     data.get('period_end') or (i.period_end and iso_local(i.period_end)),
                                     data.get('period_note', i.period_note))
@@ -5022,8 +5082,11 @@ def api_insight_update(iid):
     if 'knowledge_point_id' in data:
         i.knowledge_point_id = data.get('knowledge_point_id') or None
     if sections:
-        for key, text in sections.items():
-            setattr(i, key, text)
+        if kind == 'paper':
+            i.paper_json = sections
+        else:
+            for key, text in sections.items():
+                setattr(i, key, text)
     db.session.commit()
     return jsonify({'message': '已保存', 'insight': _insight_to_dict(i)})
 
@@ -5080,6 +5143,56 @@ def api_insight_public(iid):
                     'is_public': i.is_public, 'views': int(i.views or 0)})
 
 
+def _insight_moment_excerpt(text, limit=500):
+    """从 Markdown 正文里取一段可作短动态的纯文本摘要（去标记、去引用行）。"""
+    lines = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith('>'):
+            continue
+        lines.append(re.sub(r'^#{1,6}\s*', '', line))
+    return ' '.join(lines)[:limit]
+
+
+def _publish_community_moment(user, kind_name, title, body_text, anonymous):
+    """把一份学习资产发成社区动态（长文形态），返回新建的 CommunityMoment。"""
+    from database.models import CommunityMoment
+    anon_index = None
+    if anonymous:
+        max_idx = db.session.query(func.max(CommunityMoment.anon_index)).filter(
+            CommunityMoment.author_id == user.id,
+            CommunityMoment.is_anonymous == True,  # noqa: E712
+        ).scalar()
+        anon_index = (max_idx or 0) + 1
+    moment = CommunityMoment(
+        author_id=user.id,
+        content=_insight_moment_excerpt(f'[{kind_name}] {title}\n{body_text}'),
+        long_body=body_text[:20000],
+        is_long=True,
+        visibility='public',
+        is_anonymous=bool(anonymous),
+        anon_index=anon_index,
+    )
+    db.session.add(moment)
+    db.session.flush()
+    return moment
+
+
+def _publish_insight_moment(user, insight, kind_name, body_text, anonymous):
+    """把成果整篇发成一条社区动态（长文形态），返回新建的 CommunityMoment。"""
+    return _publish_community_moment(user, kind_name, insight.title, body_text, anonymous)
+
+
+def _notify_share(user_id, title, content, related_type, related_id):
+    """发布成功的站内通知：旁路逻辑，写挂只记日志，不能反过来把发布报成失败。"""
+    try:
+        create_notification(user_id, title, content, type='success',
+                            related_type=related_type, related_id=related_id)
+    except Exception:
+        db.session.rollback()
+        logger.exception('[learning] 发布通知创建失败 related=%s:%s', related_type, related_id)
+
+
 @api_learning_bp.route('/learning/insights/<int:iid>/share', methods=['POST'])
 @limiter.limit(RateLimitConfig.DATA_WRITE)
 def api_insight_share(iid):
@@ -5094,34 +5207,73 @@ def api_insight_share(iid):
     i = db.session.get(StudyInsight, iid)
     if not i or i.user_id != user.id:
         return jsonify({'message': '心得不存在'}), 404
+    data = request.get_json(silent=True) or {}
+    target = (data.get('target') or 'post').strip()
+    if target not in ('post', 'moment'):
+        return jsonify({'message': '分享目标只能是 post（社区帖子）或 moment（微博动态）'}), 400
+    kind = i.kind or 'insight'
+    labels = _kind_labels(kind)
+    kind_name = INSIGHT_KIND_LABELS.get(kind, kind)
+    text = _insight_to_dict(i)
+    body = [f'> 来自为学空间·{kind_name}（{text["period_text"]}）', '']
+    for key, label in labels.items():
+        seg = (text.get(key) or '').strip()
+        if seg:
+            body += [f'## {label}', '', seg, '']
+    if not any((text.get(k) or '').strip() for k in labels):
+        return jsonify({'message': f'{kind_name}还是空的，先写点内容再分享'}), 400
+    note = str(data.get('note') or '').strip()[:300]
+    if note:
+        body += ['---', '', note]
+    body_text = '\n'.join(body)
+
+    if target == 'moment':
+        if i.share_moment_id:
+            from database.models import CommunityMoment
+            alive = db.session.get(CommunityMoment, i.share_moment_id)
+            if alive is not None and not alive.deleted:
+                # 之前发过但可能中途被设回私有：回原动态的同时补回公开，保持「帖在即公开」
+                if not i.is_public:
+                    i.is_public = True
+                    db.session.commit()
+                return jsonify({'message': '这篇内容已经发过动态了', 'moment_id': alive.id,
+                                'existed': True, 'is_public': True}), 200
+            i.share_moment_id = None
+        moment = _publish_insight_moment(user, i, kind_name, body_text,
+                                          bool(data.get('anonymous')))
+        i.is_public = True
+        i.share_moment_id = moment.id
+        db.session.commit()
+        try:
+            create_notification(user.id, '已发布到社区动态',
+                                f'「{i.title}」已发布为社区动态。',
+                                type='success', related_type='community_moment',
+                                related_id=moment.id)
+        except Exception:
+            db.session.rollback()
+            logger.exception('[learning] 成果分享动态通知创建失败 moment_id=%s', moment.id)
+        return jsonify({'message': '已发布到社区动态', 'moment_id': moment.id,
+                        'is_public': True, 'target': 'moment'}), 201
+
     if i.share_post_id:
         from database.models import CommunityPost
         alive = db.session.get(CommunityPost, i.share_post_id)
         if alive is not None and not alive.deleted:
-            return jsonify({'message': '这篇心得已经分享过了', 'post_id': alive.id,
-                            'existed': True, 'is_public': bool(i.is_public)}), 200
+            if not i.is_public:
+                i.is_public = True
+                db.session.commit()
+            return jsonify({'message': '这篇内容已经分享过了', 'post_id': alive.id,
+                            'existed': True, 'is_public': True}), 200
         i.share_post_id = None
 
-    text = _insight_to_dict(i)
-    body = [f'> 来自为学空间·学习心得（{text["period_text"]}）', '']
-    for key, label in INSIGHT_SECTION_LABELS.items():
-        seg = (text.get(key) or '').strip()
-        if seg:
-            body += [f'## {label}', '', seg, '']
-    if not any((text.get(k) or '').strip() for k in INSIGHT_SECTION_LABELS):
-        return jsonify({'message': '心得还是空的，先写点内容再分享'}), 400
-    data = request.get_json(silent=True) or {}
-    note = str(data.get('note') or '').strip()[:300]
-    if note:
-        body += ['---', '', note]
-
     from utils.community_bridge import sync_to_community
+    category = 'resource' if kind == 'paper' else 'experience'
     post = sync_to_community(
         actor_id=user.id,
-        category='experience',
-        title=f'[学习心得] {i.title}',
-        content='\n'.join(body),
-        tags=list(i.tags or []) + [text['period_label']],
+        category=category,
+        title=f'[{kind_name}] {i.title}'[:100],
+        content=body_text,
+        tags=list(i.tags or []) + ([kind_name] if kind == 'paper' else [text['period_label']]),
         anonymous=bool(data.get('anonymous')),
     )
     i.is_public = True
@@ -5130,13 +5282,117 @@ def api_insight_share(iid):
 
     # 通知是旁路：帖已发成、库已落，写挂不能反过来把分享报成失败
     try:
-        create_notification(user.id, '心得已分享到社区',
-                            f'「{i.title}」已发布为社区经验帖。',
+        create_notification(user.id, '内容已分享到社区',
+                            f'「{i.title}」已发布为社区帖子。',
                             type='success', related_type='community_post', related_id=post.id)
     except Exception:
         db.session.rollback()
-        logger.exception('[learning] 心得分享通知创建失败 post_id=%s', post.id)
-    return jsonify({'message': '已分享到社区中心', 'post_id': post.id, 'is_public': True}), 201
+        logger.exception('[learning] 成果分享通知创建失败 post_id=%s', post.id)
+    return jsonify({'message': '已分享到社区中心', 'post_id': post.id,
+                    'is_public': True, 'target': 'post'}), 201
+
+
+def _parse_markdown_insight(content, labels):
+    """按「## 段名」把 .md 正文拆成段；未命中段名的正文归入首段。
+
+    标题取首个未命中段名的一级标题（# xxx）；命中段名的小标题一律视为分节。
+    """
+    label_to_key = {label: key for key, label in labels.items()}
+    first_key = next(iter(labels))
+    sections = {k: [] for k in labels}
+    title, current, preamble = None, None, []
+    for raw in (content or '').splitlines():
+        m = re.match(r'^(#{1,3})\s+(.*)$', raw.strip())
+        if m:
+            level, heading = len(m.group(1)), m.group(2).strip()
+            if level == 1 and title is None and heading not in label_to_key:
+                title = heading
+                continue
+            key = label_to_key.get(heading)
+            if key:
+                current = key
+                continue
+        (sections[current] if current else preamble).append(raw)
+    out = {k: '\n'.join(v).strip() for k, v in sections.items()}
+    if preamble and not out[first_key]:
+        out[first_key] = '\n'.join(preamble).strip()
+    return title, out
+
+
+@api_learning_bp.route('/learning/insights/<int:iid>/export.md', methods=['GET'])
+def api_insight_export_md(iid):
+    """导出为 Markdown：本人或已公开成果可下载，段名与编辑页一致。"""
+    user = verify_token()
+    if not user:
+        return jsonify({'message': '未登录'}), 401
+    i = db.session.get(StudyInsight, iid)
+    if not i or (i.user_id != user.id and not i.is_public):
+        return jsonify({'message': '内容不存在'}), 404
+    kind = i.kind or 'insight'
+    labels = _kind_labels(kind)
+    sections = _insight_sections(i)
+    meta = [f'> 类型：{INSIGHT_KIND_LABELS.get(kind, kind)}',
+            f'> 周期：{_insight_period_text(i)}',
+            f'> 更新时间：{fmt_local(i.updated_at, "%Y-%m-%d %H:%M")}']
+    if i.tags:
+        meta.append('> 标签：' + '、'.join(i.tags))
+    lines = [f'# {i.title}', ''] + meta + ['']
+    for key, label in labels.items():
+        seg = (sections.get(key) or '').strip()
+        if seg:
+            lines += [f'## {label}', '', seg, '']
+    atts = _normalize_attachments(i.attachment_json or [])
+    if atts:
+        lines += ['## 附件', '']
+        lines += [f'- {a.get("name") or a.get("filename") or "附件"}' for a in atts]
+        lines.append('')
+    body = '\n'.join(lines).rstrip() + '\n'
+    filename = re.sub(r'[\\/:*?"<>|\r\n]+', '_', i.title or 'export').strip()[:60] or 'export'
+    return Response(
+        body, mimetype='text/markdown; charset=utf-8',
+        headers={'Content-Disposition':
+                 f"attachment; filename=export.md; filename*=UTF-8''{quote(filename)}.md"})
+
+
+@api_learning_bp.route('/learning/insights/import', methods=['POST'])
+@limiter.limit(RateLimitConfig.DATA_WRITE)
+def api_insight_import_md():
+    """导入 .md：前端读文件后把全文放到 content，这里按段名还原分段并落库。"""
+    user = verify_token()
+    if not user:
+        return jsonify({'message': '未登录'}), 401
+    data = request.get_json(silent=True) or {}
+    content = str(data.get('content') or '').strip()
+    if not content:
+        return jsonify({'message': '请先选择要导入的 Markdown 文件'}), 400
+    if len(content) > 60000:
+        return jsonify({'message': 'Markdown 文件过大（上限 60000 字符）'}), 400
+    kind = (data.get('kind') or 'insight').strip()
+    if kind not in INSIGHT_KIND_LABELS:
+        return jsonify({'message': '成果类型只能是 insight（心得）或 paper（论文）'}), 400
+    labels = _kind_labels(kind)
+    md_title, sections = _parse_markdown_insight(content, labels)
+    try:
+        sections = _clean_paper_sections(sections) if kind == 'paper' \
+            else _clean_insight_sections(sections)
+        period_type = (data.get('period_type') or 'week').strip() or 'week'
+        s, e, note = _insight_range(period_type, data.get('period_start'),
+                                    data.get('period_end'), data.get('period_note'))
+    except ValueError as err:
+        return jsonify({'message': str(err)}), 400
+    title = str(data.get('title') or '').strip()[:200] or (md_title or '')[:200]
+    i = StudyInsight(
+        user_id=user.id, kind=kind,
+        title=title or f'导入的{INSIGHT_KIND_LABELS[kind]}',
+        period_type=period_type, period_start=s, period_end=e, period_note=note,
+        tags=_clean_insight_tags(data.get('tags')),
+        source='manual', is_public=False, views=0,
+        paper_json=sections if kind == 'paper' else None,
+        **(sections if kind == 'insight' else {}),
+    )
+    db.session.add(i)
+    db.session.commit()
+    return jsonify({'message': '已导入', 'insight': _insight_to_dict(i)}), 201
 
 
 # ══ v4.4 学习体验升级：AI 会话持久化/流式 · 错题归因 · 专注计时 · 打卡心情 · 自由笔记 · 讲解卡 · 图片上传 ══
@@ -5519,6 +5775,8 @@ def _md_excerpt(text, limit=100):
 def _note_to_dict(n, brief=False):
     d = {'id': n.id, 'title': n.title, 'category': n.category,
          'tags': n.tags or [], 'pinned': bool(n.pinned), 'source': n.source,
+         'is_public': bool(n.is_public),
+         'share_post_id': n.share_post_id, 'share_moment_id': n.share_moment_id,
          'attachments': _attachments_out_items(
              _normalize_attachments(n.attachment_json or []),
              f'/api/learning/attachments/{n.id}'),
@@ -5600,13 +5858,19 @@ def api_note_create():
 
 @api_learning_bp.route('/learning/notes/<int:nid>', methods=['GET'])
 def api_note_detail(nid):
+    """笔记详情：本人全量；他人只能读已公开的（未公开一律 404，不泄露存在性）。"""
     user = verify_token()
     if not user:
         return jsonify({'message': '未登录'}), 401
     n = db.session.get(StudyNote, nid)
-    if not n or n.user_id != user.id:
+    if not n or (n.user_id != user.id and not n.is_public):
         return jsonify({'message': '笔记不存在'}), 404
-    return jsonify(_note_to_dict(n))
+    data = _note_to_dict(n)
+    if n.user_id != user.id:
+        owner = db.session.get(User, n.user_id)
+        data['owner'] = {'id': n.user_id,
+                         'username': owner.username if owner else None}
+    return jsonify(data)
 
 
 @api_learning_bp.route('/learning/notes/<int:nid>', methods=['PUT'])
@@ -5658,6 +5922,112 @@ def api_note_delete(nid):
     db.session.delete(n)
     db.session.commit()
     return jsonify({'message': '已删除'})
+
+
+@api_learning_bp.route('/learning/notes/user/<int:uid>', methods=['GET'])
+def api_note_user_public(uid):
+    """某同学公开的笔记列表（只读）：公开开关的发现入口，只给摘要不给正文。"""
+    user = verify_token()
+    if not user:
+        return jsonify({'message': '未登录'}), 401
+    owner = db.session.get(User, uid)
+    if not owner:
+        return jsonify({'message': '用户不存在'}), 404
+    rows = (StudyNote.query.filter_by(user_id=uid, is_public=True)
+            .order_by(StudyNote.pinned.desc(), StudyNote.updated_at.desc())
+            .limit(100).all())
+    return jsonify({'username': owner.username,
+                    'items': [_note_to_dict(n, brief=True) for n in rows]})
+
+
+@api_learning_bp.route('/learning/notes/<int:nid>/public', methods=['PUT'])
+@limiter.limit(RateLimitConfig.DATA_WRITE)
+def api_note_public(nid):
+    """公开 / 撤回笔记（仅本人）：公开后他人可读详情。"""
+    user = verify_token()
+    if not user:
+        return jsonify({'message': '未登录'}), 401
+    n = db.session.get(StudyNote, nid)
+    if not n or n.user_id != user.id:
+        return jsonify({'message': '笔记不存在'}), 404
+    data = request.get_json(silent=True) or {}
+    if 'is_public' not in data:
+        return jsonify({'message': '请提供 is_public'}), 400
+    n.is_public = bool(data.get('is_public'))
+    db.session.commit()
+    return jsonify({'message': '已公开' if n.is_public else '已设为私有',
+                    'is_public': n.is_public})
+
+
+@api_learning_bp.route('/learning/notes/<int:nid>/share', methods=['POST'])
+@limiter.limit(RateLimitConfig.DATA_WRITE)
+def api_note_share(nid):
+    """把笔记发布到社区：帖子或动态二选一，发布即公开，按回链 id 幂等。"""
+    user = verify_token()
+    if not user:
+        return jsonify({'message': '未登录'}), 401
+    n = db.session.get(StudyNote, nid)
+    if not n or n.user_id != user.id:
+        return jsonify({'message': '笔记不存在'}), 404
+    if not (n.content or '').strip():
+        return jsonify({'message': '空白笔记先写点内容再发布'}), 400
+    data = request.get_json(silent=True) or {}
+    target = (data.get('target') or 'post').strip()
+    if target not in ('post', 'moment'):
+        return jsonify({'message': '分享目标只能是 post（社区帖子）或 moment（微博动态）'}), 400
+    anonymous = bool(data.get('anonymous'))
+    body = [f'> 来自为学空间·学习笔记（{n.category or "未分类"}）', '', n.content.strip()]
+    note = str(data.get('note') or '').strip()[:300]
+    if note:
+        body += ['', '---', '', note]
+    body_text = '\n'.join(body)
+
+    if target == 'moment':
+        if n.share_moment_id:
+            from database.models import CommunityMoment
+            alive = db.session.get(CommunityMoment, n.share_moment_id)
+            if alive is not None and not alive.deleted:
+                if not n.is_public:
+                    n.is_public = True
+                    db.session.commit()
+                return jsonify({'message': '这篇笔记已经发过动态了', 'moment_id': alive.id,
+                                'existed': True, 'is_public': True}), 200
+            n.share_moment_id = None
+        moment = _publish_community_moment(user, '学习笔记', n.title, body_text, anonymous)
+        n.is_public = True
+        n.share_moment_id = moment.id
+        db.session.commit()
+        _notify_share(user.id, '笔记已发布到社区动态',
+                      f'「{n.title}」已发布为社区动态。', 'community_moment', moment.id)
+        return jsonify({'message': '已发布到社区动态', 'moment_id': moment.id,
+                        'is_public': True, 'target': 'moment'}), 201
+
+    if n.share_post_id:
+        from database.models import CommunityPost
+        alive = db.session.get(CommunityPost, n.share_post_id)
+        if alive is not None and not alive.deleted:
+            if not n.is_public:
+                n.is_public = True
+                db.session.commit()
+            return jsonify({'message': '这篇笔记已经分享过了', 'post_id': alive.id,
+                            'existed': True, 'is_public': True}), 200
+        n.share_post_id = None
+    from utils.community_bridge import sync_to_community
+    post = sync_to_community(
+        actor_id=user.id,
+        category='resource',
+        title=f'[学习笔记] {n.title}'[:100],
+        content=body_text,
+        tags=(n.tags or []) + ([n.category] if n.category else []),
+        anonymous=anonymous,
+    )
+    n.is_public = True
+    n.share_post_id = post.id
+    db.session.commit()
+    _notify_share(user.id, '笔记已分享到社区',
+                  f'「{n.title}」已发布为社区帖子。', 'community_post', post.id)
+    return jsonify({'message': '已分享到社区中心', 'post_id': post.id,
+                    'is_public': True, 'target': 'post'}), 201
 
 
 # ── 知识点讲解卡 ──────────────────────────────────────
@@ -5825,12 +6195,12 @@ def api_learning_attachment():
 
 @api_learning_bp.route('/learning/attachments/<int:nid>/<int:idx>/download', methods=['GET'])
 def api_learning_attachment_download(nid, idx):
-    """笔记附件下载：仅本人（note 为个人资产）"""
+    """笔记附件下载：本人全量；他人仅可下载已公开笔记的附件（只读）。"""
     user = verify_token()
     if not user:
         return jsonify({'message': '未登录'}), 401
     note = db.session.get(StudyNote, nid)
-    if not note or note.user_id != user.id:
+    if not note or (note.user_id != user.id and not note.is_public):
         return jsonify({'message': '无权下载该附件'}), 403
     atts = note.attachment_json or []
     if idx < 0 or idx >= len(atts):

@@ -937,6 +937,19 @@ INSIGHT_PERIOD_LABELS = {
     'day': '按日', 'week': '按周', 'month': '按月', 'stage': '阶段', 'custom': '自定义',
 }
 
+# v7.26 学习成果双形态：心得（复盘）与论文（研究写作），同一张表按 kind 区分。
+# 论文段位固定，与心得三段一样在 API 层做长度校验与白名单。
+PAPER_SECTION_LABELS = {
+    'abstract': '摘要',
+    'keywords': '关键词',
+    'intro': '引言',
+    'method': '研究方法',
+    'result': '结果与分析',
+    'conclusion': '讨论与结论',
+    'references': '参考文献',
+}
+INSIGHT_KIND_LABELS = {'insight': '学习心得', 'paper': '学术论文'}
+
 
 class CertificateDisplay(db.Model):
     """证书展示态旁表（v7.19）：公开开关 / 浏览数 / 已分享的社区帖。
@@ -978,9 +991,13 @@ class StudyInsight(db.Model):
     id = db.Column(db.Integer, primary_key=True)
     user_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=False)
     title = db.Column(db.String(200), nullable=False)
+    # v7.26 成果形态：insight 心得（三段复盘）/ paper 论文（七段研究结构）
+    kind = db.Column(db.String(20), nullable=False, default='insight', server_default='insight')
     gains = db.Column(db.Text, nullable=False, default='')        # 学习感悟与收获
     summary = db.Column(db.Text, nullable=False, default='')      # 我的心得与总结
     reflection = db.Column(db.Text, nullable=False, default='')   # 反思创造
+    # 论文七段（摘要/关键词/引言/方法/结果/结论/参考文献），仅 kind='paper' 使用
+    paper_json = db.Column(JSONType)
     period_type = db.Column(db.String(10), nullable=False, default='week')
     period_start = db.Column(UTCDateTime)
     period_end = db.Column(UTCDateTime)
@@ -995,6 +1012,7 @@ class StudyInsight(db.Model):
     is_public = db.Column(db.Boolean, nullable=False, default=False)
     views = db.Column(db.Integer, nullable=False, default=0)
     share_post_id = db.Column(db.Integer)                         # 分享到社区中心生成的帖子 id
+    share_moment_id = db.Column(db.Integer)                       # v7.26 发布为微博动态生成的动态 id
     created_at = db.Column(UTCDateTime, nullable=False, default=utcnow)
     updated_at = db.Column(UTCDateTime, nullable=False, default=utcnow, onupdate=utcnow)
 
@@ -1002,8 +1020,10 @@ class StudyInsight(db.Model):
         db.CheckConstraint(
             "period_type IN ('day', 'week', 'month', 'stage', 'custom')", name='_insight_period_ck'),
         db.CheckConstraint("source IN ('manual', 'ai_draft')", name='_insight_source_ck'),
+        db.CheckConstraint("kind IN ('insight', 'paper')", name='_insight_kind_ck'),
         db.Index('ix_insight_user_updated', 'user_id', 'updated_at'),
         db.Index('ix_insight_public', 'is_public'),
+        db.Index('ix_insight_user_kind', 'user_id', 'kind'),
     )
 
     user = db.relationship('User', backref=db.backref('study_insights', cascade='all, delete-orphan'))
@@ -1099,12 +1119,17 @@ class StudyNote(db.Model):
     pinned = db.Column(db.Boolean, nullable=False, default=False)
     source = db.Column(db.String(10), nullable=False, default='manual')  # manual 手写 / explain 讲解卡转存
     attachment_json = db.Column(JSONType)          # 附件（v4.6，迁移 0015）：[{filename, stored_name, size, uploaded_at}]
+    # v7.27 公开与社区发布：公开后他人可读；发布到社区后回链帖子/动态 id
+    is_public = db.Column(db.Boolean, nullable=False, default=False, server_default='0')
+    share_post_id = db.Column(db.Integer)
+    share_moment_id = db.Column(db.Integer)
     created_at = db.Column(UTCDateTime, nullable=False, default=utcnow)
     updated_at = db.Column(UTCDateTime, nullable=False, default=utcnow, onupdate=utcnow)
 
     __table_args__ = (
         db.CheckConstraint("source IN ('manual', 'explain')", name='_note_source_ck'),
         db.Index('ix_study_note_user_updated', 'user_id', 'updated_at'),
+        db.Index('ix_study_note_public', 'is_public'),
     )
 
     user = db.relationship('User', backref=db.backref('study_notes', cascade='all, delete-orphan'))
@@ -2241,6 +2266,9 @@ class Notebook(db.Model):
     ctx_type = db.Column(db.String(20))
     ctx_id = db.Column(db.Integer)
     forked_from_id = db.Column(db.Integer, db.ForeignKey('notebook.id'))   # 社区 fork 来源（公开本）
+    # v7.27 发布到社区后回链的帖子/动态 id（幂等，不重复发）
+    share_post_id = db.Column(db.Integer)
+    share_moment_id = db.Column(db.Integer)
     created_at = db.Column(UTCDateTime, nullable=False, default=utcnow)
     updated_at = db.Column(UTCDateTime, nullable=False, default=utcnow, onupdate=utcnow)
 
@@ -2262,6 +2290,8 @@ class Notebook(db.Model):
             'visibility': self.visibility, 'status': self.status,
             'ctx_type': self.ctx_type, 'ctx_id': self.ctx_id,
             'forked_from_id': self.forked_from_id,
+            'share_post_id': self.share_post_id,
+            'share_moment_id': self.share_moment_id,
             'cell_count': self.cells.count(),
             'created_at': self.created_at.isoformat() if self.created_at else None,
             'updated_at': self.updated_at.isoformat() if self.updated_at else None,

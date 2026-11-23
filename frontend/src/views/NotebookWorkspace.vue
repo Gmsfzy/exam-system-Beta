@@ -22,6 +22,7 @@
           <div class="nb-card-title">
             {{ nb.title }}
             <el-tag v-if="nb.visibility === 'public'" size="small" type="success">公开</el-tag>
+            <el-tag v-if="nb.share_post_id || nb.share_moment_id" size="small" effect="plain">已发布</el-tag>
             <el-tag v-if="nb.user_id !== currentUserId" size="small" type="info">只读</el-tag>
           </div>
           <div class="nb-card-desc">{{ nb.description || '（无描述）' }}</div>
@@ -82,6 +83,13 @@
         <el-tag v-else :type="meta.backend === 'docker' ? 'success' : 'warning'" size="small">
           {{ meta.backend === 'docker' ? '容器隔离' : '本机防呆级' }}
         </el-tag>
+        <el-select v-if="!readonly && !embedded && notebook" v-model="notebook.visibility"
+                   size="small" class="nb-vis-select" @change="changeVisibility">
+          <el-option label="私有" value="private" />
+          <el-option label="公开" value="public" />
+        </el-select>
+        <el-button v-if="!readonly && !embedded && notebook && notebook.id" size="small"
+                   @click="openShare">发布到社区</el-button>
         <span class="nb-spacer"></span>
         <el-button size="small" :icon="Download" @click="exportIpynb">导出 .ipynb</el-button>
         <template v-if="!readonly">
@@ -89,7 +97,7 @@
           <el-button size="small" :icon="DocumentAdd" @click="addCell('markdown')">Markdown 单元</el-button>
           <el-button size="small" type="success" :icon="VideoPlay" :loading="runningAll" @click="runAll">运行全部</el-button>
           <el-button v-if="!isOneshot" size="small" :icon="RefreshLeft" @click="resetKernel">重置 kernel</el-button>
-          <el-button size="small" type="primary" :icon="Checked" :loading="saving" @click="saveAll">保存</el-button>
+          <el-button size="small" type="primary" :icon="Checked" :loading="saving" @click="saveAll()">保存</el-button>
         </template>
         <el-tag v-else type="info">只读浏览</el-tag>
       </div>
@@ -100,6 +108,37 @@
                     @move-up="moveCell($event, -1)" @move-down="moveCell($event, 1)" />
       <el-empty v-if="!cells.length" description="还没有单元，点上方按钮添加" />
     </template>
+
+    <!-- 发布到社区：帖子 / 微博动态二选一，发布即公开；已发过的通道置灰 -->
+    <el-dialog v-model="shareVisible" title="发布到社区" width="440px"
+               :close-on-click-modal="false" :close-on-press-escape="!sharing">
+      <template v-if="!shareBlocked">
+        <el-radio-group v-model="shareTarget" class="share-targets">
+          <el-radio value="post" :disabled="!canSharePost">
+            社区帖子（资源区，可被检索、回复与 fork）{{ canSharePost ? '' : ' · 已发布' }}
+          </el-radio>
+          <el-radio value="moment" :disabled="!canShareMoment">
+            微博动态（动态流，适合短阅读与转发）{{ canShareMoment ? '' : ' · 已发布' }}
+          </el-radio>
+        </el-radio-group>
+        <div class="share-row">
+          <el-switch v-model="shareAnonymous" />
+          <span class="share-label">匿名发布</span>
+        </div>
+        <p class="share-tip">发布后会把笔记本设为公开，同学可只读浏览并 fork 副本。</p>
+      </template>
+      <div v-else class="share-done">
+        <p class="share-done-text">这个笔记本已发布到社区：</p>
+        <el-link v-if="notebook.share_post_id" type="primary" :underline="false"
+                 @click="router.push(`/community/${notebook.share_post_id}`)">查看社区帖子</el-link>
+        <el-link v-if="notebook.share_moment_id" type="primary" :underline="false"
+                 @click="router.push(`/community/moments/${notebook.share_moment_id}`)">查看微博动态</el-link>
+      </div>
+      <template #footer>
+        <el-button :disabled="sharing" @click="shareVisible = false">取消</el-button>
+        <el-button v-if="!shareBlocked" type="primary" :loading="sharing" @click="doShare">发布</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -311,6 +350,58 @@ const changeLanguage = async (lang) => {
   }
 }
 
+// v7.27 公开 / 私有切换：公开后他人可只读浏览与 fork
+const changeVisibility = async (v) => {
+  if (!notebook.value || readonly.value) return
+  try {
+    const { data } = await request.put(`/api/notebooks/${notebook.value.id}`, { visibility: v })
+    notebook.value = { ...notebook.value, ...(data || {}) }
+    ElMessage.success(v === 'public' ? '已公开，他人可只读浏览与 fork' : '已设为私有')
+  } catch (e) {
+    notebook.value.visibility = v === 'public' ? 'private' : 'public'
+  }
+}
+
+// 发布到社区：帖子 / 动态二选一，发布即公开；已发过的通道置灰
+const shareVisible = ref(false)
+const sharing = ref(false)
+const shareTarget = ref('post')
+const shareAnonymous = ref(true)
+const canSharePost = computed(() => !(notebook.value && notebook.value.share_post_id))
+const canShareMoment = computed(() => !(notebook.value && notebook.value.share_moment_id))
+const shareBlocked = computed(() => !canSharePost.value && !canShareMoment.value)
+
+const openShare = async () => {
+  if (!notebook.value || readonly.value) return
+  if (!cells.value.length) {
+    ElMessage.warning('空笔记本先写点内容再发布')
+    return
+  }
+  // 发布内容由后端按库里的单元渲染：先把未保存的源码落库，避免发出去的是旧版本
+  await saveAll(true)
+  shareTarget.value = canSharePost.value ? 'post' : 'moment'
+  shareAnonymous.value = true
+  shareVisible.value = true
+}
+
+const doShare = async () => {
+  if (!notebook.value || shareBlocked.value) return
+  if (shareTarget.value === 'post' && !canSharePost.value) shareTarget.value = 'moment'
+  if (shareTarget.value === 'moment' && !canShareMoment.value) shareTarget.value = 'post'
+  sharing.value = true
+  try {
+    const { data } = await request.post(`/api/notebooks/${notebook.value.id}/share`,
+      { target: shareTarget.value, anonymous: shareAnonymous.value })
+    ElMessage.success(data.existed ? '这个笔记本已经发布过了'
+      : (shareTarget.value === 'moment' ? '已发布为社区动态' : '已分享到社区中心'))
+    if (data.post_id) notebook.value.share_post_id = data.post_id
+    if (data.moment_id) notebook.value.share_moment_id = data.moment_id
+    notebook.value.visibility = 'public'
+    shareVisible.value = false
+  } catch (e) { /* 拦截器已提示 */ }
+  sharing.value = false
+}
+
 const addCell = async (cellType) => {
   const { data } = await request.post(`/api/notebooks/${notebook.value.id}/cells`, { cell_type: cellType, source: '' })
   cells.value.push(data)
@@ -372,7 +463,8 @@ const resetKernel = async () => {
   ElMessage.success('kernel 已重置')
 }
 
-const saveAll = async () => {
+const saveAll = async (silent = false) => {
+  if (!notebook.value) return
   saving.value = true
   try {
     for (const c of cells.value) {
@@ -380,7 +472,7 @@ const saveAll = async () => {
         await request.put(`/api/notebooks/${notebook.value.id}/cells/${c.id}`, { source: c.source })
       }
     }
-    ElMessage.success('已保存')
+    if (!silent) ElMessage.success('已保存')
   } finally { saving.value = false }
 }
 </script>
@@ -402,4 +494,13 @@ const saveAll = async () => {
   margin: 4px 0 0; font-size: 12px; line-height: 1.5; color: var(--text-muted);
 }
 .nb-spacer { flex: 1; }
+.nb-vis-select { width: 96px; }
+
+/* v7.27 发布到社区弹窗 */
+.share-targets { display: flex; flex-direction: column; gap: 10px; align-items: flex-start; margin-bottom: 14px; }
+.share-row { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
+.share-label { font-size: 13px; color: var(--text-muted); }
+.share-tip { font-size: 12px; color: var(--text-muted); margin: 0; }
+.share-done { display: flex; flex-direction: column; gap: 8px; }
+.share-done-text { margin: 0; font-size: 13px; color: var(--text-primary); }
 </style>

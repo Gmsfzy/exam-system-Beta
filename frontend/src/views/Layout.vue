@@ -571,20 +571,20 @@ const iconMap = {
 // 新增页面请归到对应分组的 children，不要再平铺回顶层。
 const learningGroups = [
   {
-    key: 'overview', label: '学习总览', icon: iconMap.Reading,
-    children: [
-      { path: '/learning/today', label: '今日学习' },
-      { path: '/learning', label: '学习首页' },
-      { path: '/learning/report', label: '学习报告' },
-    ]
-  },
-  {
     key: 'plan', label: '学习规划', icon: iconMap.Compass,
     children: [
       { path: '/learning/repository', label: '学习规划仓' },
       { path: '/learning/paths', label: '专业路径' },
       { path: '/learning/dashboard', label: '学习规划' },
       { path: '/learning/plan', label: '学习计划' },
+    ]
+  },
+  {
+    key: 'overview', label: '学习总览', icon: iconMap.Reading,
+    children: [
+      { path: '/learning/today', label: '今日学习' },
+      { path: '/learning', label: '学习首页' },
+      { path: '/learning/report', label: '学习报告' },
     ]
   },
   {
@@ -606,8 +606,14 @@ const learningGroups = [
     key: 'notes', label: '我的笔记', icon: iconMap.Notebook,
     children: [
       { path: '/learning/notes', label: '学习笔记' },
-      { path: '/learning/insights', label: '学习心得' },
       { path: '/learning/notebook', label: '代码笔记本' },
+    ]
+  },
+  {
+    key: 'achievements', label: '学习成果', icon: iconMap.TrendCharts,
+    children: [
+      { path: '/learning/insights', label: '学习心得' },
+      { path: '/learning/papers', label: '学术论文' },
     ]
   },
   {

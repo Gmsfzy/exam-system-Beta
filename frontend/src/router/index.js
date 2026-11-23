@@ -97,7 +97,9 @@ const routes = [
       { path: 'learning/wrong', name: 'WrongNotebook', component: () => import('../views/WrongNotebook.vue'), meta: { module: 'learning' } },
       { path: 'learning/notes', name: 'StudyNotes', component: () => import('../views/StudyNotes.vue'), meta: { module: 'learning' } },
       // v7.19 学习心得：固定三段（感悟与收获 / 心得与总结 / 反思创造）+ 周期归档
-      { path: 'learning/insights', name: 'StudyInsights', component: () => import('../views/StudyInsights.vue'), meta: { module: 'learning' } },
+      { path: 'learning/insights', name: 'StudyInsights', component: () => import('../views/StudyInsights.vue'), meta: { module: 'learning', insightKind: 'insight' } },
+      // v7.26 学术论文：同一组件按七段模板承载，与心得共用 Markdown/附件/发布能力
+      { path: 'learning/papers', name: 'StudyPapers', component: () => import('../views/StudyInsights.vue'), meta: { module: 'learning', insightKind: 'paper' } },
       // v6.6 代码笔记本（Jupyter 式持久 kernel 工作台）：无 id 为列表，带 id 为编辑/只读
       { path: 'learning/notebook', name: 'NotebookList', component: () => import('../views/NotebookWorkspace.vue'), meta: { module: 'learning' } },
       { path: 'learning/notebook/:id', name: 'NotebookDetail', component: () => import('../views/NotebookWorkspace.vue'), meta: { module: 'learning' } },
