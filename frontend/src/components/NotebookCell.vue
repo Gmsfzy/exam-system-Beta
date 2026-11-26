@@ -21,7 +21,8 @@
 
     <!-- 输入区 -->
     <div class="nb-cell-input">
-      <CodeEditor v-if="cell.cell_type === 'code'" v-model="cell.source" :language="cell.language || 'python'" height="180px" />
+      <CodeEditor v-if="cell.cell_type === 'code'" v-model="cell.source" :language="cell.language || 'python'" height="180px"
+                  @run="$emit('run', cell)" @save="$emit('save')" />
       <el-input v-else-if="!mdPreview" v-model="cell.source" type="textarea" :autosize="{ minRows: 3, maxRows: 16 }"
                 placeholder="支持 Markdown + LaTeX 公式（$...$ / $$...$$）" />
       <RichContent v-else :content="cell.source" class="nb-md-preview" />
@@ -43,6 +44,7 @@
 
 <script setup>
 // Notebook 单元组件（v6.6）：code 单元 = Monaco + 富输出；markdown 单元 = 编辑/预览切换
+// v7.30：Monaco 内的 Ctrl+Enter 直接运行本单元、Ctrl+S 触发整本保存（按钮路径不变，两路共用一个 emit）
 // 富输出渲染口径与后端 api_cell_run 的 outputs 结构一一对应：
 //   stream(stdout/stderr) / error(traceback) / image(base64) / html(DataFrame 等 _repr_html_) / text(repr)
 // html 输出源自 kernel 内库生成的表格标记，仍经 DOMPurify 净化后注入（与 RichContent 同一防 XSS 口径）。
@@ -60,7 +62,7 @@ defineProps({
   // v6.7 六模块接入：嵌入式作答模式下每个代码单元附「用作作答」按钮
   answerMode: { type: Boolean, default: false },
 })
-defineEmits(['run', 'delete', 'move-up', 'move-down', 'use-answer', 'interrupt'])
+defineEmits(['run', 'delete', 'move-up', 'move-down', 'use-answer', 'interrupt', 'save'])
 
 const mdPreview = ref(false)
 

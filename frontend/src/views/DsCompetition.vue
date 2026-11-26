@@ -28,7 +28,8 @@
           <div class="panel">
             <h3>🧪 在线工作台</h3>
             <p class="tip">约定：读取 <code>train.csv</code> 等公开数据，把预测写回 <code>submission.csv</code>（<code>df.to_csv('submission.csv', index=False)</code>），仅可用 numpy / pandas。</p>
-            <CodeEditor v-model="code" height="340px" :readonly="!joined || comp.status === 'ended'" />
+            <CodeEditor v-model="code" height="340px" :readonly="!joined || comp.status === 'ended'"
+                        @run="joined && comp.status !== 'ended' && runCode()" />
             <div class="run-bar">
               <el-button type="primary" :loading="running" :disabled="!joined || comp.status === 'ended'" @click="runCode">▶ 运行</el-button>
               <el-button type="warning" plain :icon="Notebook" :disabled="!joined || comp.status === 'ended'"

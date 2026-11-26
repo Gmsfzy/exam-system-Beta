@@ -610,18 +610,70 @@ class LearningPathNode(db.Model):
     notebook = db.relationship('Notebook', foreign_keys=[notebook_id])
 
 
+class PlanCategoryEnum:
+    """学习架构分类（v7.32）：学段/领域五分类，规划仓按此归档框架模板。"""
+    UNIVERSITY = 'university'
+    MIDDLE = 'middle'
+    PRIMARY = 'primary'
+    SOCIAL = 'social'
+    EXAM = 'exam'
+
+    ALL = (UNIVERSITY, MIDDLE, PRIMARY, SOCIAL, EXAM)
+    LABELS = {
+        UNIVERSITY: '大学',
+        MIDDLE: '中学',
+        PRIMARY: '小学',
+        SOCIAL: '社会学科',
+        EXAM: '等级考试',
+    }
+
+    @classmethod
+    def label(cls, category):
+        return cls.LABELS.get(category, category)
+
+
+class PlanSubject(db.Model):
+    """规划仓的学科/专业目录（v7.32）：按分类归档，内置若干，用户可自行添加。
+
+    owner_id 为空表示系统内置（所有人可见）；非空表示用户自建（仅本人可见/可删）。
+    模板通过 subject_id 归属到某个学科，同一分类下名称唯一，避免重复造目录。
+    """
+    __tablename__ = 'plan_subject'
+    id = db.Column(db.Integer, primary_key=True)
+    name = db.Column(db.String(50), nullable=False)
+    category = db.Column(db.String(20), nullable=False, default='university')
+    owner_id = db.Column(db.Integer, db.ForeignKey('user.id'), index=True)
+    is_builtin = db.Column(db.Boolean, nullable=False, default=False, server_default='0')
+    created_at = db.Column(UTCDateTime, nullable=False, default=utcnow)
+
+    __table_args__ = (
+        db.UniqueConstraint('category', 'name', name='_plan_subject_uc'),
+        db.Index('ix_plan_subject_category', 'category'),
+    )
+
+    owner = db.relationship('User')
+
+
 class PlanTemplate(db.Model):
-    """学习规划仓模板（v7.21）：可复用的学习路线模板，任何登录用户可建。
+    """学习规划仓模板（v7.21，v7.32 升级为学习架构）：可复用的学习路线模板。
 
     template_type：structured 结构化（条目挂课程/章节/知识点）
                    unstructured 非结构化（条目为外链/富文本/附件）
     visibility：private 仅自己可见 / public 公开到模板市场
+    category/subject_id：按学段分类 + 学科专业归档（v7.32）
+    is_framework：学习架构模板——条目只写阶段/模块框架，不含具体讲义与知识点（v7.32）
+    is_builtin：系统内置框架，普通用户不可改删（v7.32）
     """
     __tablename__ = 'plan_template'
     id = db.Column(db.Integer, primary_key=True)
     title = db.Column(db.String(100), nullable=False)
     description = db.Column(db.Text)
     major_id = db.Column(db.Integer, db.ForeignKey('major.id'))          # 可空：跨专业通用模板
+    subject_id = db.Column(db.Integer, db.ForeignKey('plan_subject.id'))
+    category = db.Column(db.String(20), nullable=False, default='university',
+                         server_default='university')
+    is_framework = db.Column(db.Boolean, nullable=False, default=False, server_default='0')
+    is_builtin = db.Column(db.Boolean, nullable=False, default=False, server_default='0')
     template_type = db.Column(db.String(20), nullable=False, default='structured')
     visibility = db.Column(db.String(10), nullable=False, default='private')
     difficulty = db.Column(db.String(20), default='medium')
@@ -634,10 +686,13 @@ class PlanTemplate(db.Model):
     __table_args__ = (
         db.Index('ix_plan_tpl_visibility', 'visibility'),
         db.Index('ix_plan_tpl_major', 'major_id'),
+        db.Index('ix_plan_tpl_category', 'category'),
+        db.Index('ix_plan_tpl_subject', 'subject_id'),
     )
 
     owner = db.relationship('User')
     major = db.relationship('Major')
+    subject = db.relationship('PlanSubject')
     items = db.relationship('PlanTemplateItem', backref='template', lazy=True,
                             cascade='all, delete-orphan',
                             order_by='PlanTemplateItem.order_num')
@@ -648,7 +703,7 @@ class PlanTemplateItem(db.Model):
     __tablename__ = 'plan_template_item'
     id = db.Column(db.Integer, primary_key=True)
     template_id = db.Column(db.Integer, db.ForeignKey('plan_template.id'), nullable=False)
-    item_type = db.Column(db.String(20), nullable=False, default='course')  # course/chapter/knowledge_point/link/text/file
+    item_type = db.Column(db.String(20), nullable=False, default='course')  # course/chapter/knowledge_point/link/text/file/module
     title = db.Column(db.String(200))
     course_id = db.Column(db.Integer, db.ForeignKey('course.id'))
     chapter_id = db.Column(db.Integer, db.ForeignKey('chapter.id'))
@@ -1133,6 +1188,36 @@ class StudyNote(db.Model):
     )
 
     user = db.relationship('User', backref=db.backref('study_notes', cascade='all, delete-orphan'))
+
+
+class StudyNoteLink(db.Model):
+    """笔记双链边表（v7.29 第三批，迁移 0057）。
+
+    定位是「正文里 [[目标]] 的物化索引」，不是第二份真值：阅读视图与图谱仍以
+    正文现算为准（否则改名/编辑就会让索引反过来决定用户看到什么）。边表只用来把
+    两件事变成可 SQL 查询：待创建链接（target_title 在库里没有同名笔记）与反查
+    「谁引用了我」，避开每开一次图就扫一千篇正文。
+
+    刻意只存 target_title 不存 target_note_id：Obsidian 的 unresolved link 本来就
+    是「先链后建」，存 id 会额外背上目标被删/改名后的悬空与陈旧问题。
+    """
+    id = db.Column(db.Integer, primary_key=True)
+    user_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=False)
+    source_note_id = db.Column(db.Integer, db.ForeignKey('study_note.id', ondelete='CASCADE'),
+                               nullable=False)
+    target_title = db.Column(db.String(200), nullable=False)
+    created_at = db.Column(UTCDateTime, nullable=False, default=utcnow)
+
+    __table_args__ = (
+        db.UniqueConstraint('source_note_id', 'target_title', name='uq_note_link_source_target'),
+        db.Index('ix_note_link_user_target', 'user_id', 'target_title'),
+        db.Index('ix_note_link_source', 'source_note_id'),
+    )
+
+    # 两条外键都显式声明 relationship 并带 cascade：历史上 Notebook.user_id 只写 FK
+    # 不写 relationship，同事务删 user 时 PG 直接 ForeignKeyViolation（v7.4 踩过）
+    user = db.relationship('User', backref=db.backref('study_note_links', cascade='all, delete-orphan'))
+    note = db.relationship('StudyNote', backref=db.backref('out_links', cascade='all, delete-orphan'))
 
 
 class ExplainCard(db.Model):

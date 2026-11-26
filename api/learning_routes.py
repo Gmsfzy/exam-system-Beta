@@ -27,7 +27,7 @@ from database.models import (
     Exam, ExamSession, ExamStudent, ExamStatusEnum, Answer, Result,
     KnowledgePoint, KnowledgeEdge,
     LearningPath, LearningPathNode,
-    PlanTemplate, PlanTemplateItem,
+    PlanTemplate, PlanTemplateItem, PlanSubject, PlanCategoryEnum,
     UserPathEnrollment, UserNodeProgress, LearningResource,
     KnowledgeMastery, UserKpNote, QuizAttempt, QuizAttemptAnswer,
     ReviewItem, StudyCheckin, PathCertificate, DailyTask,
@@ -36,6 +36,7 @@ from database.models import (
     INSIGHT_SECTION_LABELS, INSIGHT_PERIOD_LABELS,
     PAPER_SECTION_LABELS, INSIGHT_KIND_LABELS,
     AiChatConversation, AiChatMessage, FocusSession, StudyNote, ExplainCard,
+    StudyNoteLink,
     StudyFolder, StudyMaterial, MaterialFavorite, MaterialReport, UserFollow,
     AiUsageLog, AiQuota, Notebook, AiAskRecord,
     question_knowledge_point,
@@ -2462,8 +2463,9 @@ def api_node_delete(path_id, node_id):
 
 
 # ── 学习规划仓（v7.21）：专业课程库 + 模板库 + 一键生成个人路径 ─────────
+# v7.32 升级为「学习架构」：按学段分类 + 学科目录，框架模板只给阶段/模块骨架
 
-_TPL_ITEM_TYPES = ('course', 'chapter', 'knowledge_point', 'link', 'text', 'file')
+_TPL_ITEM_TYPES = ('course', 'chapter', 'knowledge_point', 'link', 'text', 'file', 'module')
 
 
 def _tpl_item_title(it):
@@ -2507,14 +2509,21 @@ def _tpl_item_to_dict(it):
     }
 
 
-def _tpl_to_dict(t, current_user_id=None, with_items=False):
-    items = t.items
+def _tpl_to_dict(t, current_user_id=None, with_items=False, items=None):
+    # items 可由列表接口批量预取后传入，避免每行都触发一次关联查询（N+1）
+    items = list(items) if items is not None else t.items
     d = {
         'id': t.id,
         'title': t.title,
         'description': t.description,
         'major_id': t.major_id,
         'major_name': t.major.name if t.major else None,
+        'subject_id': t.subject_id,
+        'subject_name': t.subject.name if t.subject else None,
+        'category': t.category or PlanCategoryEnum.UNIVERSITY,
+        'category_label': PlanCategoryEnum.label(t.category),
+        'is_framework': bool(t.is_framework),
+        'is_builtin': bool(t.is_builtin),
         'template_type': t.template_type,
         'visibility': t.visibility,
         'difficulty': t.difficulty,
@@ -2528,9 +2537,45 @@ def _tpl_to_dict(t, current_user_id=None, with_items=False):
         'created_at': iso_local(t.created_at),
         'updated_at': iso_local(t.updated_at) if t.updated_at else None,
     }
+    if t.is_framework:
+        # 卡片直接展示「这套架构长什么样」：只给前 6 个阶段标题与时长，
+        # 详情页再拉全量条目；避免用户只看到「4 个阶段」却不知道是哪四段。
+        d['stages'] = [{
+            'title': _tpl_item_title(i),
+            'minutes': i.estimated_minutes or 0,
+            'required': bool(i.required),
+        } for i in items[:6]]
+        d['stages_more'] = max(0, len(items) - 6)
+    else:
+        d['stages'] = []
+        d['stages_more'] = 0
     if with_items:
         d['items'] = [_tpl_item_to_dict(i) for i in items]
     return d
+
+
+def _normalize_category(raw):
+    cat = (str(raw or '')).strip()
+    return cat if cat in PlanCategoryEnum.ALL else PlanCategoryEnum.UNIVERSITY
+
+
+def _resolve_plan_subject(data, category, owner_id):
+    """模板归属学科：优先 subject_id；也接受 subject_name（不存在则代建，便于自行添加专业）"""
+    sid = data.get('subject_id') or None
+    if sid:
+        subj = db.session.get(PlanSubject, sid)
+        if not subj or subj.category != category:
+            raise ValueError('学科不存在，或与所选分类不一致')
+        return subj
+    name = (str(data.get('subject_name') or '')).strip()[:50]
+    if not name:
+        return None
+    subj = PlanSubject.query.filter_by(category=category, name=name).first()
+    if not subj:
+        subj = PlanSubject(name=name, category=category, owner_id=owner_id)
+        db.session.add(subj)
+        db.session.flush()
+    return subj
 
 
 def _normalize_tpl_item(data, order_num):
@@ -2564,6 +2609,12 @@ def _normalize_tpl_item(data, order_num):
     elif item_type == 'file':
         if not file_name:
             raise ValueError('附件条目需要先上传文件')
+    elif item_type == 'module':
+        # 学习架构条目：只写阶段/模块骨架，content 存「阶段目标与产出」的框架说明
+        if not title:
+            raise ValueError('阶段/模块需要填写名称')
+        if not content:
+            raise ValueError('阶段/模块需要填写框架说明（阶段目标与产出）')
 
     return PlanTemplateItem(
         item_type=item_type, title=title,
@@ -2571,7 +2622,7 @@ def _normalize_tpl_item(data, order_num):
         chapter_id=chapter_id if item_type == 'chapter' else None,
         knowledge_point_id=kp_id if item_type == 'knowledge_point' else None,
         url=url if item_type == 'link' else None,
-        content=content if item_type == 'text' else None,
+        content=content if item_type in ('text', 'module') else None,
         file_name=file_name if item_type == 'file' else None,
         file_size=int(data.get('file_size') or 0) or None,
         required=bool(data.get('required', True)),
@@ -2580,16 +2631,24 @@ def _normalize_tpl_item(data, order_num):
     )
 
 
-def _replace_tpl_items(tpl, raw_items):
-    """整列重写模板条目（删旧建新）：条目顺序即学习顺序"""
+def _replace_tpl_items(tpl, raw_items, framework=False):
+    """整列重写模板条目（删旧建新）：条目顺序即学习顺序
+
+    framework=True 时只允许 module 条目——学习架构模板不挂讲义/知识点。
+    """
     if not isinstance(raw_items, list):
         raise ValueError('条目列表格式错误')
-    # 先删后建：order_num 的唯一约束不允许新旧混存
-    PlanTemplateItem.query.filter_by(template_id=tpl.id).delete()
+    # 先删后建：order_num 的唯一约束不允许新旧混存。
+    # 逐条 ORM 删除而非 bulk delete——SQLite 离线镜像靠会话事件捕获删除，
+    # bulk delete 不触发事件会让镜像残留旧行，撞上 (template_id, order_num) 唯一约束。
+    for old in PlanTemplateItem.query.filter_by(template_id=tpl.id).all():
+        db.session.delete(old)
     db.session.flush()
     for idx, raw in enumerate(raw_items, start=1):
         if not isinstance(raw, dict):
             raise ValueError('条目格式错误')
+        if framework and (raw.get('item_type') or 'course') != 'module':
+            raise ValueError('学习架构模板只能包含阶段/模块条目')
         item = _normalize_tpl_item(raw, idx)
         item.template_id = tpl.id
         db.session.add(item)
@@ -2599,9 +2658,116 @@ def _get_own_template(user, tid):
     tpl = db.session.get(PlanTemplate, tid)
     if not tpl:
         return None, (jsonify({'message': '模板不存在'}), 404)
+    if tpl.is_builtin:
+        return None, (jsonify({'message': '系统内置框架不可编辑或删除'}), 403)
     if tpl.owner_id != user.id:
         return None, (jsonify({'message': '只有模板创建者可以修改'}), 403)
     return tpl, None
+
+
+@api_learning_bp.route('/learning/plan-templates/categories', methods=['GET'])
+def api_plan_categories():
+    """学习架构分类总览：五类学段 + 各分类下可见模板数"""
+    user, err = _require_login()
+    if err:
+        return err
+
+    framework = (request.args.get('framework') or '').strip().lower()
+    q = db.session.query(PlanTemplate.category, func.count(PlanTemplate.id)) \
+        .filter(or_(PlanTemplate.visibility == 'public',
+                    PlanTemplate.owner_id == user.id))
+    # 学习架构页只列框架模板：计数口径必须与列表的 framework=1 一致，
+    # 否则分类标签显示 3 篇、点进去却是 0 篇。
+    if framework in ('1', 'true'):
+        q = q.filter(PlanTemplate.is_framework.is_(True))
+    rows = q.group_by(PlanTemplate.category).all()
+    counts = dict(rows)
+    return jsonify([{
+        'key': key,
+        'label': PlanCategoryEnum.label(key),
+        'count': counts.get(key, 0),
+    } for key in PlanCategoryEnum.ALL])
+
+
+@api_learning_bp.route('/learning/plan-templates/subjects', methods=['GET'])
+def api_plan_subjects():
+    """学科/专业目录：内置 + 我的自建，按分类筛选并带模板数"""
+    user, err = _require_login()
+    if err:
+        return err
+
+    category = _normalize_category(request.args.get('category'))
+    rows = PlanSubject.query.filter(
+        PlanSubject.category == category,
+        or_(PlanSubject.owner_id.is_(None), PlanSubject.owner_id == user.id),
+    ).order_by(PlanSubject.is_builtin.desc(), PlanSubject.id).all()
+
+    framework = (request.args.get('framework') or '').strip().lower()
+    cnt_q = db.session.query(PlanTemplate.subject_id, func.count(PlanTemplate.id)) \
+        .filter(PlanTemplate.subject_id.isnot(None),
+                or_(PlanTemplate.visibility == 'public',
+                    PlanTemplate.owner_id == user.id))
+    if framework in ('1', 'true'):
+        cnt_q = cnt_q.filter(PlanTemplate.is_framework.is_(True))
+    counts = dict(cnt_q.group_by(PlanTemplate.subject_id).all())
+
+    return jsonify([{
+        'id': s.id,
+        'name': s.name,
+        'category': s.category,
+        'is_builtin': bool(s.is_builtin),
+        'is_mine': bool(s.owner_id and s.owner_id == user.id),
+        'templates_count': counts.get(s.id, 0),
+    } for s in rows])
+
+
+@api_learning_bp.route('/learning/plan-templates/subjects', methods=['POST'])
+@limiter.limit(RateLimitConfig.DATA_WRITE)
+def api_plan_subject_create():
+    """自行添加学科/专业：同一分类下名称唯一，归创建者所有"""
+    user, err = _require_login()
+    if err:
+        return err
+
+    data = request.get_json(silent=True) or {}
+    name = (str(data.get('name') or '')).strip()
+    if not name:
+        return jsonify({'message': '学科名称不能为空'}), 400
+    if len(name) > 50:
+        return jsonify({'message': '学科名称长度不能超过 50 字符'}), 400
+    category = _normalize_category(data.get('category'))
+    if PlanSubject.query.filter_by(category=category, name=name).first():
+        return jsonify({'message': '该分类下已有同名学科'}), 400
+
+    subj = PlanSubject(name=name, category=category, owner_id=user.id)
+    db.session.add(subj)
+    db.session.commit()
+    return jsonify({
+        'id': subj.id, 'name': subj.name, 'category': subj.category,
+        'is_builtin': False, 'is_mine': True, 'templates_count': 0,
+        'message': '学科已添加',
+    }), 201
+
+
+@api_learning_bp.route('/learning/plan-templates/subjects/<int:sid>', methods=['DELETE'])
+def api_plan_subject_delete(sid):
+    """删除自建学科：内置不可删；仍挂模板时拒绝，避免目录悬挂"""
+    user, err = _require_login()
+    if err:
+        return err
+
+    subj = db.session.get(PlanSubject, sid)
+    if not subj:
+        return jsonify({'message': '学科不存在'}), 404
+    if subj.is_builtin or subj.owner_id != user.id:
+        return jsonify({'message': '只能删除自己添加的学科'}), 403
+    used = PlanTemplate.query.filter_by(subject_id=subj.id).count()
+    if used:
+        return jsonify({'message': f'该学科下还有 {used} 个模板，先移走或删除模板'}), 400
+
+    db.session.delete(subj)
+    db.session.commit()
+    return jsonify({'message': '学科已删除'})
 
 
 @api_learning_bp.route('/learning/plan-templates/catalog', methods=['GET'])
@@ -2667,6 +2833,9 @@ def api_plan_template_list():
 
     scope = (request.args.get('scope') or 'market').strip()
     major_id = request.args.get('major_id', type=int)
+    subject_id = request.args.get('subject_id', type=int)
+    category = (request.args.get('category') or '').strip()
+    framework = (request.args.get('framework') or '').strip().lower()
     tpl_type = request.args.get('type')
     kw = (request.args.get('q') or '').strip()
     page = max(int(request.args.get('page', 1) or 1), 1)
@@ -2682,6 +2851,14 @@ def api_plan_template_list():
         q = q.filter(PlanTemplate.visibility == 'public')
     if major_id:
         q = q.filter(PlanTemplate.major_id == major_id)
+    if subject_id:
+        q = q.filter(PlanTemplate.subject_id == subject_id)
+    if category in PlanCategoryEnum.ALL:
+        q = q.filter(PlanTemplate.category == category)
+    if framework in ('1', 'true'):
+        q = q.filter(PlanTemplate.is_framework.is_(True))
+    elif framework in ('0', 'false'):
+        q = q.filter(PlanTemplate.is_framework.is_(False))
     if tpl_type in ('structured', 'unstructured'):
         q = q.filter(PlanTemplate.template_type == tpl_type)
     if kw:
@@ -2689,11 +2866,21 @@ def api_plan_template_list():
                          PlanTemplate.description.ilike(f'%{kw}%')))
 
     total = q.count()
-    rows = q.order_by(PlanTemplate.use_count.desc(), PlanTemplate.created_at.desc()) \
+    rows = q.order_by(PlanTemplate.is_builtin.desc(),
+                      PlanTemplate.use_count.desc(),
+                      PlanTemplate.created_at.desc()) \
         .offset((page - 1) * per_page).limit(per_page).all()
+    # 一次性把本页条目的条目行取回：既给学习架构卡片取阶段预览，
+    # 也顺带消掉 _tpl_to_dict 里 len(t.items) 的 N+1 查询。
+    item_map = defaultdict(list)
+    ids = [t.id for t in rows]
+    if ids:
+        for it in PlanTemplateItem.query.filter(PlanTemplateItem.template_id.in_(ids)) \
+                .order_by(PlanTemplateItem.template_id, PlanTemplateItem.order_num).all():
+            item_map[it.template_id].append(it)
     return jsonify({
         'total': total, 'page': page, 'per_page': per_page,
-        'items': [_tpl_to_dict(t, user.id) for t in rows],
+        'items': [_tpl_to_dict(t, user.id, items=item_map.get(t.id, [])) for t in rows],
     })
 
 
@@ -2731,6 +2918,55 @@ def api_plan_template_detail(tid):
     return jsonify(_tpl_to_dict(tpl, user.id, with_items=True))
 
 
+@api_learning_bp.route('/learning/plan-templates/<int:tid>/fork', methods=['POST'])
+@limiter.limit(RateLimitConfig.DATA_WRITE)
+def api_plan_template_fork(tid):
+    """复制为我的模板：内置/他人公开架构不可改，但可一键拷贝成私有副本再调整。"""
+    user, err = _require_login()
+    if err:
+        return err
+    tpl = db.session.get(PlanTemplate, tid)
+    if not tpl:
+        return jsonify({'message': '模板不存在'}), 404
+    if tpl.visibility != 'public' and tpl.owner_id != user.id:
+        return jsonify({'message': '模板不存在'}), 404
+
+    data = request.get_json(silent=True) or {}
+    title = (data.get('title') or '').strip() or f'{tpl.title}（副本）'
+    copy = PlanTemplate(
+        title=title[:100],
+        description=tpl.description,
+        major_id=tpl.major_id,
+        subject_id=tpl.subject_id,
+        category=tpl.category,
+        is_framework=bool(tpl.is_framework),
+        is_builtin=False,
+        template_type=tpl.template_type,
+        visibility='private',
+        difficulty=tpl.difficulty,
+        target_hours=tpl.target_hours,
+        owner_id=user.id,
+    )
+    db.session.add(copy)
+    db.session.flush()
+    for it in tpl.items:
+        db.session.add(PlanTemplateItem(
+            template_id=copy.id, item_type=it.item_type, title=it.title,
+            course_id=it.course_id, chapter_id=it.chapter_id,
+            knowledge_point_id=it.knowledge_point_id,
+            url=it.url, content=it.content,
+            file_name=it.file_name, file_size=it.file_size,
+            required=it.required, estimated_minutes=it.estimated_minutes,
+            order_num=it.order_num,
+        ))
+    db.session.commit()
+    return jsonify({
+        'message': f'已复制为「{copy.title}」，可继续调整阶段',
+        'template_id': copy.id,
+        'template': _tpl_to_dict(copy, user.id, with_items=True),
+    }), 201
+
+
 @api_learning_bp.route('/learning/plan-templates', methods=['POST'])
 @limiter.limit(RateLimitConfig.DATA_WRITE)
 def api_plan_template_create():
@@ -2747,11 +2983,21 @@ def api_plan_template_create():
         return jsonify({'message': '专业不存在'}), 404
     tpl_type = data.get('template_type') if data.get('template_type') in ('structured', 'unstructured') else 'structured'
     visibility = data.get('visibility') if data.get('visibility') in ('public', 'private') else 'private'
+    category = _normalize_category(data.get('category'))
+    is_framework = bool(data.get('is_framework'))
+    try:
+        subject = _resolve_plan_subject(data, category, user.id)
+    except ValueError as e:
+        db.session.rollback()
+        return jsonify({'message': str(e)}), 400
 
     tpl = PlanTemplate(
         title=title[:100],
         description=(data.get('description') or '').strip() or None,
         major_id=major_id,
+        subject_id=subject.id if subject else None,
+        category=category,
+        is_framework=is_framework,
         template_type=tpl_type,
         visibility=visibility,
         difficulty=data.get('difficulty') or 'medium',
@@ -2762,7 +3008,7 @@ def api_plan_template_create():
     db.session.flush()
     if 'items' in data:
         try:
-            _replace_tpl_items(tpl, data.get('items') or [])
+            _replace_tpl_items(tpl, data.get('items') or [], framework=is_framework)
         except ValueError as e:
             db.session.rollback()
             return jsonify({'message': str(e)}), 400
@@ -2788,6 +3034,17 @@ def api_plan_template_update(tid):
         tpl.title = title[:100]
     if 'description' in data:
         tpl.description = (data.get('description') or '').strip() or None
+    if 'category' in data:
+        tpl.category = _normalize_category(data.get('category'))
+    if 'subject_id' in data or 'subject_name' in data:
+        try:
+            subject = _resolve_plan_subject(data, tpl.category, user.id)
+        except ValueError as e:
+            db.session.rollback()
+            return jsonify({'message': str(e)}), 400
+        tpl.subject_id = subject.id if subject else None
+    if 'is_framework' in data:
+        tpl.is_framework = bool(data.get('is_framework'))
     if 'major_id' in data:
         major_id = data.get('major_id') or None
         if major_id and not db.session.get(Major, major_id):
@@ -2803,10 +3060,18 @@ def api_plan_template_update(tid):
         tpl.target_hours = int(data.get('target_hours') or 0) or None
     if 'items' in data:
         try:
-            _replace_tpl_items(tpl, data.get('items') or [])
+            _replace_tpl_items(tpl, data.get('items') or [], framework=bool(tpl.is_framework))
         except ValueError as e:
             db.session.rollback()
             return jsonify({'message': str(e)}), 400
+    elif tpl.is_framework:
+        # 只改形态、不重写条目时也要保证存量条目全是阶段/模块
+        bad = PlanTemplateItem.query.filter(
+            PlanTemplateItem.template_id == tpl.id,
+            PlanTemplateItem.item_type != 'module').count()
+        if bad:
+            db.session.rollback()
+            return jsonify({'message': '学习架构模板只能包含阶段/模块条目'}), 400
     db.session.commit()
     return jsonify({'message': '已保存', 'template': _tpl_to_dict(tpl, user.id, with_items=True)})
 
@@ -2837,6 +3102,8 @@ def api_plan_template_item_add(tid):
         return err
 
     data = request.get_json(silent=True) or {}
+    if tpl.is_framework and (data.get('item_type') or 'course') != 'module':
+        return jsonify({'message': '学习架构模板只能添加阶段/模块条目'}), 400
     max_order = db.session.query(func.max(PlanTemplateItem.order_num)) \
         .filter_by(template_id=tid).scalar() or 0
     try:
@@ -2873,6 +3140,8 @@ def api_plan_template_item_update(tid, item_id):
         }, **data}, item.order_num)
     except ValueError as e:
         return jsonify({'message': str(e)}), 400
+    if tpl.is_framework and fresh.item_type != 'module':
+        return jsonify({'message': '学习架构模板只能包含阶段/模块条目'}), 400
     for k in ('item_type', 'title', 'course_id', 'chapter_id', 'knowledge_point_id',
               'url', 'content', 'file_name', 'file_size', 'required',
               'estimated_minutes', 'order_num'):
@@ -2908,6 +3177,41 @@ def api_plan_template_item_delete(tid, item_id):
     return jsonify({'message': '条目已删除'})
 
 
+def _framework_schedule(items, start, weekly_hours):
+    """按「每周投入小时数」把阶段骨架排成周区间。
+
+    只做确定性的比例排期，不猜用户每天学多久：总周数 = ceil(总分钟 / 每周分钟)，
+    每阶段的结束周按累计分钟向上取整，阶段至少占 1 周。前端生成向导用同一算法
+    做实时预览，所以这里的边界（含开始/结束日期）必须保持一致。
+    """
+    total_minutes = sum((i.estimated_minutes or 0) for i in items)
+    per_week = max(1, int(weekly_hours)) * 60
+    stages = []
+    cum = 0
+    prev_end_week = 0
+    for it in items:
+        cum += it.estimated_minutes or 0
+        end_week = max(prev_end_week + 1, int(math.ceil(cum / per_week)) if cum else prev_end_week + 1)
+        stages.append({
+            'title': _tpl_item_title(it),
+            'hours': round((it.estimated_minutes or 0) / 60, 1),
+            'start_week': prev_end_week + 1,
+            'end_week': end_week,
+            'start_date': (start + timedelta(weeks=prev_end_week)).isoformat(),
+            'end_date': (start + timedelta(weeks=end_week) - timedelta(days=1)).isoformat(),
+        })
+        prev_end_week = end_week
+    weeks = prev_end_week or 1
+    return {
+        'start_date': start.isoformat(),
+        'end_date': (start + timedelta(weeks=weeks) - timedelta(days=1)).isoformat(),
+        'weeks': weeks,
+        'weekly_hours': int(weekly_hours),
+        'total_hours': round(total_minutes / 60, 1),
+        'stages': stages,
+    }
+
+
 @api_learning_bp.route('/learning/plan-templates/<int:tid>/use', methods=['POST'])
 @limiter.limit(RateLimitConfig.DATA_WRITE)
 def api_plan_template_use(tid):
@@ -2925,20 +3229,64 @@ def api_plan_template_use(tid):
 
     data = request.get_json(silent=True) or {}
     major_id = data.get('major_id') or tpl.major_id
+    if not major_id and tpl.is_framework:
+        # 学习架构跨学段通用（中学/小学/社会/考证），不强绑真实专业：
+        # 复用自我学习的「自由学习空间」作命名容器，考试目录侧已过滤该专业
+        major = Major.query.filter_by(name=SELF_LEARN_MAJOR_NAME).first()
+        if not major:
+            major = Major(name=SELF_LEARN_MAJOR_NAME[:50],
+                          description='自我学习：学习架构模板生成的学习空间')
+            db.session.add(major)
+            db.session.flush()
+        major_id = major.id
     if not major_id:
         return jsonify({'message': '该模板未指定专业，请先选择所属专业'}), 400
     if not db.session.get(Major, major_id):
         return jsonify({'message': '专业不存在'}), 404
+
+    # 学习架构的生成向导可带「开始日期 + 每周投入」：有这两项就落成带起止日期的
+    # 可执行计划；没带则保持原来的纯骨架草稿，不擅自替用户排期。
+    weekly_hours = data.get('weekly_hours')
+    if weekly_hours not in (None, ''):
+        try:
+            weekly_hours = int(weekly_hours)
+        except (TypeError, ValueError):
+            return jsonify({'message': '每周投入小时数必须是整数'}), 400
+        if not (1 <= weekly_hours <= 80):
+            return jsonify({'message': '每周投入小时数需在 1-80 之间'}), 400
+    else:
+        weekly_hours = None
+    start_date = None
+    if data.get('start_date'):
+        try:
+            start_date = _parse_plan_date(data.get('start_date'))
+        except (TypeError, ValueError):
+            return jsonify({'message': '开始日期格式应为 YYYY-MM-DD'}), 400
+    schedule = None
+    if tpl.is_framework and weekly_hours:
+        schedule = _framework_schedule(tpl.items, start_date or local_today(), weekly_hours)
 
     title = (data.get('title') or '').strip() or tpl.title
     # 同专业下标题+版本唯一：撞名时追加时间戳，不覆盖已有路径
     if LearningPath.query.filter_by(major_id=major_id, title=title[:100], version='v1').first():
         title = f'{title[:80]} {fmt_local(utcnow(), "%m-%d %H:%M")}'
 
+    desc = tpl.description
+    if tpl.is_framework:
+        tag = ' · '.join(x for x in (
+            PlanCategoryEnum.label(tpl.category),
+            tpl.subject.name if tpl.subject else None) if x)
+        desc = f'【学习架构 · {tag}】{desc or ""}'.strip()
+        if schedule:
+            desc = (f'{desc}\n计划：{schedule["start_date"]} 开始 · 每周 {weekly_hours} 小时'
+                    f' · 约 {schedule["weeks"]} 周完成（{schedule["end_date"]}）').strip()
+
     path = LearningPath(
         major_id=major_id, title=title[:100],
-        description=tpl.description,
-        target_hours=tpl.target_hours,
+        description=desc,
+        start_date=date.fromisoformat(schedule['start_date']) if schedule else None,
+        target_end_date=date.fromisoformat(schedule['end_date']) if schedule else None,
+        target_hours=int(math.ceil(schedule['total_hours'])) if schedule else tpl.target_hours,
         difficulty=tpl.difficulty or 'medium',
         creator_id=user.id,
         status='draft',
@@ -2973,6 +3321,7 @@ def api_plan_template_use(tid):
         'message': '已生成学习路径并加入我的学习路径',
         'path_id': path.id,
         'nodes_count': len(node_ids),
+        'schedule': schedule,
     }), 201
 
 
@@ -5744,6 +6093,64 @@ def api_checkin_calendar():
 
 _NOTE_CONTENT_MAX = 20000
 
+# ── v7.34 Obsidian 属性面板：正文开头 YAML frontmatter（不建表） ──────────
+# 属性/别名只存在正文里，Obsidian 与其它 Markdown 工具都认得这个位置，导出即带走；
+# 建表则要为「正文里已有一份、库里再存一份」做双向对账，改标题时还要同步两份真值。
+# 这里刻意只解析 Obsidian 常用的「键: 值」「键: [a, b]」「键:\n  - a」三种写法：
+# 引入 PyYAML 只为读几行属性不值得，而且用户手写嵌套结构只要缩进错一次，整篇就打不开。
+_FM_MAX = 4000
+_FM_RE = re.compile(r'\A---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)')
+_FM_KEY_RE = re.compile(r'^([A-Za-z0-9_\-\u4e00-\u9fa5]+)\s*:\s*(.*)$')
+
+
+def _parse_frontmatter(text):
+    """解析正文开头的 frontmatter，返回 (meta, 去掉该块后的正文)。
+
+    无法识别的行直接跳过但不删正文：meta 只用于展示与索引，正文始终原样保留。
+    """
+    src = str(text or '')
+    m = _FM_RE.match(src)
+    if not m:
+        return {}, src
+    lines = m.group(1)[:_FM_MAX].splitlines()
+    meta, i = {}, 0
+    while i < len(lines):
+        line = lines[i]
+        i += 1
+        if not line.strip() or line.lstrip().startswith('#'):
+            continue
+        km = _FM_KEY_RE.match(line.strip())
+        if not km:
+            continue
+        key, raw = km.group(1), km.group(2).strip()
+        if not raw:
+            arr = []
+            while i < len(lines) and re.match(r'^\s*-\s+', lines[i]):
+                item = re.sub(r'^\s*-\s+', '', lines[i]).strip().strip('"\'')
+                if item:
+                    arr.append(item)
+                i += 1
+            meta[key] = arr
+            continue
+        if raw.startswith('[') and raw.endswith(']'):
+            meta[key] = [x.strip().strip('"\'') for x in raw[1:-1].split(',') if x.strip()]
+        else:
+            meta[key] = raw.strip('"\'')
+    return meta, src[m.end():]
+
+
+def _note_frontmatter(n):
+    """从笔记正文取 (别名列表, 自定义属性)；别名参与双链解析与全局索引。"""
+    meta, _ = _parse_frontmatter(n.content or '')
+    aliases = meta.pop('aliases', [])
+    if isinstance(aliases, str):
+        aliases = [a.strip() for a in re.split(r'[,，、]', aliases) if a.strip()]
+    if not isinstance(aliases, list):
+        aliases = []
+    aliases = [str(a).strip()[:100] for a in aliases if str(a).strip()][:20]
+    return aliases, meta
+
+
 _MD_LINK_RE = re.compile(r'!?\[([^\]]*)\]\(([^)\s]*)\)')
 
 
@@ -5773,9 +6180,10 @@ def _md_excerpt(text, limit=100):
 
 
 def _note_to_dict(n, brief=False):
+    aliases, props = _note_frontmatter(n)
     d = {'id': n.id, 'title': n.title, 'category': n.category,
          'tags': n.tags or [], 'pinned': bool(n.pinned), 'source': n.source,
-         'is_public': bool(n.is_public),
+         'is_public': bool(n.is_public), 'aliases': aliases, 'properties': props,
          'share_post_id': n.share_post_id, 'share_moment_id': n.share_moment_id,
          'attachments': _attachments_out_items(
              _normalize_attachments(n.attachment_json or []),
@@ -5808,6 +6216,7 @@ def api_note_list():
         return jsonify({'message': '未登录'}), 401
     kw = (request.args.get('q') or '').strip()
     tag = (request.args.get('tag') or '').strip()
+    tag_deep = (request.args.get('tag_deep') or '').strip()
     category = (request.args.get('category') or '').strip()
     query = StudyNote.query.filter_by(user_id=user.id)
     if kw:
@@ -5818,7 +6227,15 @@ def api_note_list():
         query = query.filter(StudyNote.tags.like(f'%"{tag}"%'))
     if category:
         query = query.filter_by(category=category)
-    items = query.order_by(StudyNote.pinned.desc(), StudyNote.updated_at.desc()).limit(200).all()
+    if tag_deep:
+        # 嵌套标签父级筛选：命中 `父` 本身与 `父/子` 任意层级。刻意在 Python 侧比而
+        # 不拼 LIKE '父/%'——标签里允许出现 % 和 _，LIKE 通配会把别人的标签当模式用
+        rows = query.order_by(StudyNote.pinned.desc(), StudyNote.updated_at.desc()).limit(1000).all()
+        items = [n for n in rows
+                 if any(t == tag_deep or str(t).startswith(tag_deep + _NESTED_TAG_SEP)
+                        for t in (n.tags or []))][:200]
+    else:
+        items = query.order_by(StudyNote.pinned.desc(), StudyNote.updated_at.desc()).limit(200).all()
     all_tags = sorted({t for n in StudyNote.query.filter_by(user_id=user.id).all()
                        for t in (n.tags or [])})
     categories = sorted({n.category for n in StudyNote.query.filter_by(user_id=user.id).all()
@@ -5853,6 +6270,7 @@ def api_note_create():
         n.attachment_json = _normalize_attachments(data.get('attachments')) or None
     db.session.add(n)
     db.session.commit()
+    _sync_note_links(user, n)
     return jsonify({'message': '已创建', 'note': _note_to_dict(n)})
 
 
@@ -5873,6 +6291,32 @@ def api_note_detail(nid):
     return jsonify(data)
 
 
+def _relink_references(uid, old_title, new_title, exclude_id=None, limit=1000):
+    """标题改名后，把本人其它笔记里的 [[旧名]] / [[旧名|别名]] / [[旧名#小节]] 改成新名。
+
+    与 Obsidian 一致：改的是引用文字，不动目标笔记正文；未在正文里出现的旧名不凭空造链接。
+    只处理本人笔记（他人笔记不在同一命名空间，替别人改正文是越权）。
+    """
+    pattern = re.compile(r'\[\[' + re.escape(old_title) + r'(?=[\]\|#])')
+    rows = (StudyNote.query.filter(StudyNote.user_id == uid,
+                                   StudyNote.id != (exclude_id if exclude_id else -1))
+            .order_by(StudyNote.updated_at.desc()).limit(limit).all())
+    changed = []
+    for m in rows:
+        text = m.content or ''
+        new_text = pattern.sub('[[' + new_title, text)
+        if new_text != text:
+            m.content = new_text
+            changed.append(m)
+    if changed:
+        db.session.commit()
+        user = db.session.get(User, uid)
+        if user:
+            for m in changed:
+                _sync_note_links(user, m)
+    return len(changed)
+
+
 @api_learning_bp.route('/learning/notes/<int:nid>', methods=['PUT'])
 @limiter.limit(RateLimitConfig.DATA_WRITE)
 def api_note_update(nid):
@@ -5882,6 +6326,7 @@ def api_note_update(nid):
     n = db.session.get(StudyNote, nid)
     if not n or n.user_id != user.id:
         return jsonify({'message': '笔记不存在'}), 404
+    old_title = (n.title or '').strip()
     data = request.get_json(silent=True) or {}
     if 'title' in data:
         title = str(data.get('title') or '').strip()
@@ -5907,7 +6352,13 @@ def api_note_update(nid):
     if 'pinned' in data:
         n.pinned = bool(data.get('pinned'))
     db.session.commit()
-    return jsonify({'message': '已保存', 'note': _note_to_dict(n)})
+    # v7.34 标题改名自动改链：只改本人其它笔记正文里的 [[旧名]]，并同步边表
+    relinked = 0
+    new_title = (n.title or '').strip()
+    if old_title and new_title and old_title != new_title:
+        relinked = _relink_references(user.id, old_title, new_title, exclude_id=n.id)
+    _sync_note_links(user, n)
+    return jsonify({'message': '已保存', 'note': _note_to_dict(n), 'relinked': relinked})
 
 
 @api_learning_bp.route('/learning/notes/<int:nid>', methods=['DELETE'])
@@ -5922,6 +6373,436 @@ def api_note_delete(nid):
     db.session.delete(n)
     db.session.commit()
     return jsonify({'message': '已删除'})
+
+
+# ── v7.28 Obsidian 式双链：图谱与反向链接（只读聚合，零表结构变更） ──
+# 口径与前端 frontend/src/utils/wiki.js 的 WIKI_RE 一致，改一处要同步另一处。
+# 为什么不建边表：本阶段边是从正文现算的派生数据，落库就要面对「历史笔记回填 +
+# PG/SQLite 镜像同步新表 + 改名后边陈旧」三重风险；先按只读聚合上线，边表留到后续
+# 单独评估。上限 1000 篇，超出按最近更新截断，避免大账号一次拉全表拖垮请求。
+_WIKI_RE = re.compile(r'\[\[([^\]\|#]{1,200})(?:#[^\]\|]*)?(?:\|([^\]]{1,200}))?\]\]')
+
+
+def _extract_wiki_targets(text):
+    """抽取正文里的 [[目标]] 标题，去重保序；别名不参与解析，目标始终是 [[#]] 前那段"""
+    out, seen = [], set()
+    for m in _WIKI_RE.finditer(str(text or '')):
+        t = (m.group(1) or '').strip()
+        if t and t not in seen:
+            seen.add(t)
+            out.append(t)
+    return out
+
+
+@api_learning_bp.route('/learning/notes/graph', methods=['GET'])
+def api_note_graph():
+    """本人笔记的双链图谱：节点=笔记，边=[[链接]] 解析结果。
+
+    同时给出 missing（引用了但还没有对应笔记的标题），前端据此渲染「待创建」
+    链接与孤点提示；反向链接不单独出接口，前端从 edges 反查即可。
+    """
+    user = verify_token()
+    if not user:
+        return jsonify({'message': '未登录'}), 401
+    rows = (StudyNote.query.filter_by(user_id=user.id)
+            .order_by(StudyNote.updated_at.desc()).limit(1000).all())
+
+    # 同名笔记按 Obsidian 的就近原则取最近更新的一篇，并把这个歧义如实标出来
+    title_index, alias_index, ambiguous = {}, {}, set()
+    for n in rows:
+        t = (n.title or '').strip()
+        if not t:
+            continue
+        if t in title_index:
+            ambiguous.add(t)
+            continue          # 已按 updated_at 倒序，先入即最近更新者
+        title_index[t] = n
+        # v7.34 别名参与解析：[[旧名]] 命中目标笔记的 aliases 也算有效链接；
+        # 标题优先于别名（同名/同别名时以最近更新的标题为准），歧义不单独报告。
+        aliases, _ = _note_frontmatter(n)
+        for a in aliases:
+            if a and a not in title_index and a not in alias_index:
+                alias_index[a] = n
+
+    nodes = [{'id': n.id, 'title': n.title, 'category': n.category,
+              'tags': n.tags or [], 'source': n.source, 'is_public': bool(n.is_public),
+              'aliases': _note_frontmatter(n)[0],
+              'updated_at': iso_local(n.updated_at)} for n in rows]
+
+    edges, missing = [], {}
+    seen_edge = set()
+    for n in rows:
+        for t in _extract_wiki_targets(n.content):
+            dst = title_index.get(t) or alias_index.get(t)
+            if dst is None:
+                missing.setdefault(t, []).append(n.id)
+                continue
+            if dst.id == n.id:
+                continue      # 自链不成边
+            if (n.id, dst.id) in seen_edge:
+                continue      # 同一目标被标题与别名各引一次，只算一条边
+            seen_edge.add((n.id, dst.id))
+            edges.append({'source': n.id, 'target': dst.id, 'title': t})
+
+    degree = {}
+    for e in edges:
+        degree[e['source']] = degree.get(e['source'], 0) + 1
+        degree[e['target']] = degree.get(e['target'], 0) + 1
+    for node in nodes:
+        node['degree'] = degree.get(node['id'], 0)
+
+    return jsonify({
+        'total': len(nodes),
+        'nodes': nodes,
+        'edges': edges,
+        'orphans': [node['id'] for node in nodes if node['degree'] == 0],
+        'missing': [{'title': t, 'from': ids} for t, ids in
+                    sorted(missing.items(), key=lambda kv: -len(kv[1]))[:50]],
+        'ambiguous_titles': sorted(ambiguous),
+    })
+
+
+# ── v7.29 Obsidian 第二批：嵌套标签树 / 每日笔记 / Markdown 导入导出 ──────────
+# 仍然零迁移：嵌套标签只是 tags 里的斜杠写法（`_clean_note_tags` 本来就不拦斜杠），
+# 每日笔记复用「标题 == 上海日历日」这一约定 get-or-create，模板放前端 localStorage
+# （属个人写作偏好，不该为它建表，也不该跨设备静默覆盖用户自己改过的模板）。
+# 刻意不给 StudyNote.source 加 'daily' 取值：那列有 CHECK 白名单，动它要迁移 +
+# 镜像 CHECK 对账白名单同步，用一个 category 字符串就能表达的事不值得担这个风险。
+_NESTED_TAG_SEP = '/'
+_DAILY_CATEGORY = '每日笔记'
+_DAILY_TEMPLATE = (
+    '# {date}\n\n'
+    '## 今天学了什么\n\n- \n\n'
+    '## 卡住的地方\n\n- \n\n'
+    '## 明天要做什么\n\n- \n\n'
+    '> 想链到别的笔记就敲两个左方括号 `[[`，会弹出候选列表。\n'
+)
+
+# v7.34 周期笔记扩展到周记/月记：标题即周期（ISO 周 `2026-W48` / `2026-11`），
+# 与日报同一套 get-or-create 语义，仍然零迁移（标题唯一约定即主键）。
+_WEEKLY_CATEGORY = '每周笔记'
+_MONTHLY_CATEGORY = '每月笔记'
+_WEEKLY_TEMPLATE = (
+    '# {date}\n\n'
+    '## 本周学了什么\n\n- \n\n'
+    '## 遇到的卡点\n\n- \n\n'
+    '## 下周计划\n\n- \n\n'
+    '> 敲 `[[` 链接到相关笔记，让周记成为索引页。\n'
+)
+_MONTHLY_TEMPLATE = (
+    '# {date}\n\n'
+    '## 本月完成\n\n- \n\n'
+    '## 掌握得最好的\n\n- \n\n'
+    '## 需要回炉的\n\n- \n\n'
+    '## 下月目标\n\n- \n\n'
+    '> 敲 `[[` 链接到相关笔记，让月记成为索引页。\n'
+)
+
+
+def _note_tag_pairs(uid, limit=1000):
+    """本人标签计数 [(标签, 篇数)]，按标签字典序；上限与图谱接口同口径防大账号拖垮"""
+    counts = {}
+    rows = (StudyNote.query.filter_by(user_id=uid)
+            .order_by(StudyNote.updated_at.desc()).limit(limit).all())
+    for n in rows:
+        for t in (n.tags or []):
+            t = str(t).strip()
+            if t:
+                counts[t] = counts.get(t, 0) + 1
+    return sorted(counts.items())
+
+
+def _build_tag_tree(pairs):
+    """把 `领域/子领域` 折成树。
+
+    每个节点给两个计数：`own` 是恰好打上这个全名的篇数，`count` 是含所有子孙的累计
+    篇数（父节点上单独点一下就知道整棵树里有多少篇，不必逐层展开）。节点同时带
+    `path`（父/子全名）与 `children`，前端树筛选直接把 path 当 `tag_deep` 传回来。
+    """
+    root = {}
+    for tag, cnt in pairs:
+        name = str(tag or '').strip()
+        if not name:
+            continue
+        parts = [p.strip() for p in name.split(_NESTED_TAG_SEP) if p.strip()]
+        if not parts:
+            continue
+        siblings = root
+        node = None
+        path = []
+        for p in parts:
+            path.append(p)
+            node = siblings.get(p)
+            if node is None:
+                node = {'name': p, 'path': _NESTED_TAG_SEP.join(path),
+                        'own': 0, 'count': 0, 'children': {}}
+                siblings[p] = node
+            node['count'] += cnt        # 祖先累计
+            siblings = node['children']
+        node['own'] += cnt              # 只有末级节点“拥有”这个全名
+
+    def to_list(mapping):
+        return [dict(node, children=to_list(node['children']))
+                for _, node in sorted(mapping.items(), key=lambda kv: kv[0])]
+    return to_list(root)
+
+
+@api_learning_bp.route('/learning/notes/tags', methods=['GET'])
+def api_note_tag_tree():
+    """本人标签的扁平计数 + 斜杠嵌套树（只读聚合，不新增表）。"""
+    user = verify_token()
+    if not user:
+        return jsonify({'message': '未登录'}), 401
+    pairs = _note_tag_pairs(user.id)
+    return jsonify({
+        'flat': [{'tag': t, 'count': c} for t, c in pairs],
+        'tree': _build_tag_tree(pairs),
+        'nested': any(_NESTED_TAG_SEP in t for t, _ in pairs),
+    })
+
+
+@api_learning_bp.route('/learning/notes/daily', methods=['POST'])
+@limiter.limit(RateLimitConfig.DATA_WRITE)
+def api_note_daily():
+    """周期笔记（日报/周报/月报）：按上海日历期 get-or-create，连点不建第二篇。
+
+    日期口径必须走 `local_today()`：库内 UTC 时刻 + 固定 +8 意味着按 UTC 日切会在
+    本地 00:00–07:59 拿到「昨天」，那正是每日笔记最容易踩错的时间段。
+    v7.34 起同一端点接受 `period=day|week|month`，默认 day 保持旧调用方行为不变。
+    """
+    user = verify_token()
+    if not user:
+        return jsonify({'message': '未登录'}), 401
+    data = request.get_json(silent=True) or {}
+    period = str(data.get('period') or 'day').strip().lower()
+    if period not in ('day', 'week', 'month'):
+        period = 'day'
+    today = local_today()
+    # v7.35 日历点任意日期：显式 date 作为周期锚点，缺省仍是今天
+    req_date = str(data.get('date') or '').strip()
+    if req_date:
+        try:
+            picked = date.fromisoformat(req_date)
+        except ValueError:
+            return jsonify({'message': 'date 格式应为 YYYY-MM-DD'}), 400
+        if not (1970 <= picked.year <= 2100):
+            return jsonify({'message': '日期超出可记录范围'}), 400
+        today = picked
+    if period == 'week':
+        iso = today.isocalendar()
+        day = f'{iso[0]}-W{iso[1]:02d}'
+        category, template = _WEEKLY_CATEGORY, _WEEKLY_TEMPLATE
+    elif period == 'month':
+        day = today.strftime('%Y-%m')
+        category, template = _MONTHLY_CATEGORY, _MONTHLY_TEMPLATE
+    else:
+        day = today.strftime('%Y-%m-%d')
+        category, template = _DAILY_CATEGORY, _DAILY_TEMPLATE
+    n = (StudyNote.query.filter_by(user_id=user.id, title=day)
+         .order_by(StudyNote.updated_at.desc()).first())
+    created = n is None
+    if created:
+        n = StudyNote(user_id=user.id, title=day,
+                      content=template.format(date=day),
+                      category=category, tags=[category])
+        db.session.add(n)
+        db.session.commit()
+        _sync_note_links(user, n)
+    label = {'day': '今日笔记', 'week': '本周周记', 'month': '本月月记'}[period]
+    return jsonify({'message': f'已创建{label}' if created else f'{label}已存在，直接打开',
+                    'date': day, 'period': period, 'created': created,
+                    'note': _note_to_dict(n)})
+
+
+@api_learning_bp.route('/learning/notes/<int:nid>/export.md', methods=['GET'])
+def api_note_export_md(nid):
+    """笔记导出 Markdown：本人或已公开笔记可下载，元信息走引用行可与正文一起带走。"""
+    user = verify_token()
+    if not user:
+        return jsonify({'message': '未登录'}), 401
+    n = db.session.get(StudyNote, nid)
+    if not n or (n.user_id != user.id and not n.is_public):
+        return jsonify({'message': '笔记不存在'}), 404
+    meta = [f'> 分类：{n.category}' if n.category else '',
+            ('> 标签：' + '、'.join(n.tags)) if n.tags else '',
+            f'> 更新时间：{fmt_local(n.updated_at, "%Y-%m-%d %H:%M")}',
+            f'> 可见性：{"公开" if n.is_public else "私有"}']
+    lines = [f'# {n.title}', ''] + [m for m in meta if m] + ['', n.content or '']
+    atts = _normalize_attachments(n.attachment_json or [])
+    if atts:
+        lines += ['', '## 附件（导出为文本清单，重新上传才会变回附件）', '']
+        lines += [f'- {a.get("name") or a.get("filename") or "附件"}' for a in atts]
+    body = '\n'.join(lines).rstrip() + '\n'
+    filename = re.sub(r'[\\/:*?"<>|\r\n]+', '_', n.title or 'note').strip()[:60] or 'note'
+    return Response(
+        body, mimetype='text/markdown; charset=utf-8',
+        headers={'Content-Disposition':
+                 f"attachment; filename=export.md; filename*=UTF-8''{quote(filename)}.md"})
+
+
+@api_learning_bp.route('/learning/notes/import', methods=['POST'])
+@limiter.limit(RateLimitConfig.DATA_WRITE)
+def api_note_import_md():
+    """导入 .md：前端读文件后把全文放 content，这里拆回标题/分类/标签并新建笔记。
+
+    只走创建一条路径，绝不按标题改已有笔记——「导入」静默覆盖别人写过的正文是数据
+    事故；撞名就加时间戳并存。附件不在本轮承诺范围内（md 是纯文本，带不走二进制）。
+    """
+    user = verify_token()
+    if not user:
+        return jsonify({'message': '未登录'}), 401
+    data = request.get_json(silent=True) or {}
+    raw = str(data.get('content') or '')
+    if not raw.strip():
+        return jsonify({'message': '请先选择要导入的 Markdown 文件'}), 400
+    if len(raw) > _NOTE_CONTENT_MAX:
+        return jsonify({'message': f'笔记正文上限 {_NOTE_CONTENT_MAX} 字，'
+                                   f'当前 {len(raw)} 字，请拆分后再导入'}), 400
+    lines = raw.splitlines()
+    title, category, tags = None, None, []
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    if lines and lines[0].startswith('# '):
+        title = lines.pop(0)[2:].strip()
+    # 标题与元信息行之间导出时空一行，不先跳过就拆不到元信息（会把它当正文留下）
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    while lines and lines[0].lstrip().startswith('>'):
+        head = lines[0].lstrip()[1:].strip()
+        hit = re.findall(r'^(分类|标签|可见性|更新时间)：(.*)$', head)
+        if not hit:
+            break          # 不是本格式导出的引用行，归回正文，不自作主张删用户内容
+        lines.pop(0)
+        for key, value in hit:
+            if key == '分类' and value.strip():
+                category = value.strip()[:_NOTE_CATEGORY_MAX]
+            elif key == '标签':
+                tags = [t.strip() for t in re.split(r'[、,，]', value) if t.strip()]
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    title = str(data.get('title') or '').strip()[:_NOTE_TITLE_MAX] or (title or '')[:_NOTE_TITLE_MAX]
+    title = title or '导入的笔记'
+    if (StudyNote.query.filter_by(user_id=user.id, title=title).first() is not None):
+        title = f'{title}-{local_today().strftime("%m%d-%H%M")}'[:_NOTE_TITLE_MAX]
+    n = StudyNote(user_id=user.id, title=title, content='\n'.join(lines).strip(),
+                  category=category, tags=_clean_note_tags(tags))
+    db.session.add(n)
+    db.session.commit()
+    _sync_note_links(user, n)
+    return jsonify({'message': '已导入', 'note': _note_to_dict(n)}), 201
+
+
+# ── v7.29 Obsidian 第三批：双链边表（物化索引）与未链接提及 ───────────────
+# 边表不是第二份真值：图谱与阅读视图仍以正文现算为准（api_note_graph 口径不变），
+# 边表只把两件事变成可 SQL 查询：待创建链接、以及「谁引用了我」的反查。
+# 这样分级故意而为之：索引落后只让运营查询不准，不会让用户看到的链接变错。
+# 所以写钩子的失败语义定成「只记日志、不动笔记」，补数据走 rebuild_note_links。
+def _sync_note_links(user, note):
+    """按正文当前内容增删这篇笔记的出边；任何异常都不外溢到笔记写路径。"""
+    try:
+        targets = set(_extract_wiki_targets(note.content))
+        rows = StudyNoteLink.query.filter_by(source_note_id=note.id).all()
+        existing = {r.target_title for r in rows}
+        if targets == existing:
+            return
+        for t in targets - existing:
+            db.session.add(StudyNoteLink(user_id=user.id, source_note_id=note.id,
+                                         target_title=t[:200]))
+        for r in rows:
+            if r.target_title not in targets:
+                db.session.delete(r)
+        db.session.commit()
+    except Exception:
+        db.session.rollback()
+        logger.exception('[note_link] 边表同步失败 note_id=%s', getattr(note, 'id', None))
+
+
+def rebuild_note_links(user_ids=None, dry_run=True, per_user=1000):
+    """把历史笔记正文里的 [[目标]] 灌进边表；dry_run 只统计不写库。
+
+    上线边表时必须先跑一次 dry-run 对齐数量，确认要改的行数合理再 --apply；
+    历史数据不回填的话，「谁引用了我」对旧笔记永远是空，看上去就像功能坏了。
+    只覆盖有正文的笔记，不改任何一行笔记本身。
+    """
+    stats = {'users': 0, 'notes': 0, 'add': 0, 'remove': 0, 'dirty_notes': 0,
+             'written': not dry_run}
+    uq = db.session.query(StudyNote.user_id)
+    if user_ids:
+        uq = uq.filter(StudyNote.user_id.in_(list(user_ids)))
+    for uid in sorted({r[0] for r in uq.distinct().all()}):
+        stats['users'] += 1
+        rows = (StudyNote.query.filter_by(user_id=uid)
+                .order_by(StudyNote.updated_at.desc()).limit(per_user).all())
+        dirty = False
+        for n in rows:
+            stats['notes'] += 1
+            targets = set(_extract_wiki_targets(n.content))
+            links = StudyNoteLink.query.filter_by(source_note_id=n.id).all()
+            existing = {r.target_title for r in links}
+            add, drop = targets - existing, existing - targets
+            stats['add'] += len(add)
+            stats['remove'] += len(drop)
+            if not (add or drop):
+                continue
+            dirty = True
+            stats['dirty_notes'] += 1
+            if dry_run:
+                continue
+            for t in add:
+                db.session.add(StudyNoteLink(user_id=uid, source_note_id=n.id,
+                                             target_title=t[:200]))
+            for r in links:
+                if r.target_title in drop:
+                    db.session.delete(r)
+        if dirty and not dry_run:
+            db.session.commit()
+    return stats
+
+
+_MENTION_MIN_LEN = 2      # 单字标题满篇都是，提及列表只会是噪声
+
+
+@api_learning_bp.route('/learning/notes/<int:nid>/mentions', methods=['GET'])
+def api_note_unlinked_mentions(nid):
+    """未链接提及（Obsidian Unlinked mentions）：别的笔记正文里写了本篇标题，
+    但没用 [[..]] 包起来。返回命中篇数与片段供前端一键补链。
+
+    只本人、只读：候选正文里可能含别人的私有笔记内容，所以下他人一律 404；
+    本接口绝不改写任何笔记——补链动作回到编辑器由用户自己保存。
+    """
+    user = verify_token()
+    if not user:
+        return jsonify({'message': '未登录'}), 401
+    n = db.session.get(StudyNote, nid)
+    if not n or n.user_id != user.id:
+        return jsonify({'message': '笔记不存在'}), 404
+    title = (n.title or '').strip()
+    if len(title) < _MENTION_MIN_LEN:
+        return jsonify({'title': title, 'total': 0, 'items': [],
+                        'reason': '标题太短，未链接提及会全是噪声'})
+    rows = (StudyNote.query.filter(StudyNote.user_id == user.id, StudyNote.id != n.id)
+            .order_by(StudyNote.updated_at.desc()).limit(1000).all())
+    items = []
+    for m in rows:
+        text = m.content or ''
+        if title not in text:
+            continue
+        linked = [mm.span() for mm in _WIKI_RE.finditer(text)]
+        hits = []
+        pos = text.find(title)
+        while pos != -1:
+            if not any(s <= pos < e for s, e in linked):
+                hits.append(pos)
+            pos = text.find(title, pos + len(title))
+        if not hits:
+            continue
+        cut = max(0, hits[0] - 40)
+        snippet = text[cut:hits[0] + len(title) + 60].replace('\n', ' ').strip()
+        items.append({'id': m.id, 'title': m.title, 'count': len(hits),
+                      'snippet': ('…' if cut else '') + snippet})
+        if len(items) >= 30:
+            break
+    return jsonify({'title': title, 'total': len(items), 'items': items})
 
 
 @api_learning_bp.route('/learning/notes/user/<int:uid>', methods=['GET'])
@@ -6125,6 +7006,7 @@ def api_explain_to_note(eid):
                   source='explain')
     db.session.add(n)
     db.session.commit()
+    _sync_note_links(user, n)
     return jsonify({'message': '已转存为笔记', 'note': _note_to_dict(n, brief=True)})
 
 

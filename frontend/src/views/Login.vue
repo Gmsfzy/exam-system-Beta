@@ -96,15 +96,6 @@
             </el-form-item>
           </el-form>
 
-          <div class="divider">
-            <span>测试账号</span>
-          </div>
-
-          <div class="test-accounts">
-            <el-tag type="info" effect="plain" size="small">教师: nfpz / 123123</el-tag>
-            <el-tag type="info" effect="plain" size="small">学生: 123 / 123123</el-tag>
-          </div>
-
           <div class="login-footer">
             <span>还没有账户？</span>
             <router-link to="/register" class="register-link">立即注册</router-link>
@@ -444,31 +435,6 @@ const handleLogin = async () => {
   color: #764ba2;
 }
 
-.divider {
-  display: flex;
-  align-items: center;
-  margin: 24px 0;
-  color: #94a3b8;
-  font-size: 13px;
-}
-.divider::before,
-.divider::after {
-  content: '';
-  flex: 1;
-  height: 1px;
-  background: #e2e8f0;
-}
-.divider span {
-  padding: 0 16px;
-}
-
-.test-accounts {
-  display: flex;
-  gap: 10px;
-  justify-content: center;
-  flex-wrap: wrap;
-}
-
 /* 动画 */
 .animate-fade-in {
   animation: fadeIn 0.8s ease-out;
@@ -609,21 +575,6 @@ const handleLogin = async () => {
 
 .dark .login-btn:hover {
   box-shadow: 0 12px 30px rgba(99, 102, 241, 0.55);
-}
-
-.dark .divider {
-  color: var(--text-light);
-}
-
-.dark .divider::before,
-.dark .divider::after {
-  background: rgba(148, 163, 184, 0.2);
-}
-
-.dark .test-accounts .el-tag {
-  background: rgba(99, 102, 241, 0.15);
-  border-color: rgba(99, 102, 241, 0.25);
-  color: var(--text-secondary);
 }
 
 .dark .login-footer {

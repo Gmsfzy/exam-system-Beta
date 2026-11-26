@@ -193,22 +193,10 @@ const currentAnswerKey = computed(() => {
 // v4.6.1 枚举收敛：题型中文名单一来源 frontend/src/utils/enums.js
 import { typeLabel } from '../utils/enums'
 
-const getOptions = (options) => {
-  // v7.7 修复：后端 JSONType 列已自动反序列化为对象/数组，不再需要 JSON.parse
-  // 兼容三种格式：字符串（兜底）、对象 {A: "..."}、数组 ["..."]
-  if (options == null) return []
-  let parsed = options
-  if (typeof options === 'string') {
-    try { parsed = JSON.parse(options) } catch { return [] }
-  }
-  if (Array.isArray(parsed)) {
-    return parsed.map((value, i) => ({ key: String.fromCharCode(65 + i), value }))
-  }
-  if (typeof parsed === 'object') {
-    return Object.entries(parsed).map(([key, value]) => ({ key, value }))
-  }
-  return []
-}
+// v7.28 收口：选项归一不再各页各写一份，统一引用 utils/options.js
+// （兼容数组 / 对象 / JSON 字符串三形态，数组按位置出 A/B/C 并剥重复前缀）
+import { normalizeOptions } from '../utils/options'
+const getOptions = normalizeOptions
 
 const toggleMulti = (key) => {
   const idx = multiAnswer.value.indexOf(key)

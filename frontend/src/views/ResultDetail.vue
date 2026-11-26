@@ -176,14 +176,10 @@ const loadResult = async (id) => {
   }
 }
 
-const getOptions = (optionsStr) => {
-  try {
-    const options = JSON.parse(optionsStr)
-    return Object.entries(options).map(([key, value]) => ({ key, value }))
-  } catch {
-    return []
-  }
-}
+// v7.28 修复：成绩详情回看时 options 下发为数组，旧的 JSON.parse 写法必抛并被
+// catch 吐成空数组 → 学生看不到自己当时面对的题目选项。归一到 utils/options.js。
+import { normalizeOptions } from '../utils/options'
+const getOptions = normalizeOptions
 
 const goBack = () => {
   router.push('/results')

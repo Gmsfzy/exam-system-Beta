@@ -131,14 +131,10 @@ const loadGrading = async (examId, studentId) => {
   }
 }
 
-const getOptions = (optionsStr) => {
-  try {
-    const options = JSON.parse(optionsStr)
-    return Object.entries(options).map(([key, value]) => ({ key, value }))
-  } catch {
-    return []
-  }
-}
+// v7.28 修复：与考试/成绩页同一缺陷——options 下发为数组，JSON.parse 必抛并被
+// catch 吐成空数组，导致批改时看不到选择题选项。归一逻辑收口到 utils/options.js。
+import { normalizeOptions } from '../utils/options'
+const getOptions = normalizeOptions
 
 const pendingCount = computed(() =>
   (gradingData.value.answers || []).filter(a => a.needs_manual_grade).length)

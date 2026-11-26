@@ -437,7 +437,7 @@ const goNode = (n) => {
     window.open(n.file_url, '_blank', 'noopener')
     return
   }
-  if (n.node_type === 'text' && n.content) {
+  if ((n.node_type === 'text' || n.node_type === 'module') && n.content) {
     textNode.value = n
     textDlg.value = true
     return

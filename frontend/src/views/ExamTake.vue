@@ -315,14 +315,11 @@ const formatTime = (seconds) => {
   return `${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`
 }
 
-const getOptions = (optionsStr) => {
-  try {
-    const options = JSON.parse(optionsStr)
-    return Object.entries(options).map(([key, value]) => ({ key, value }))
-  } catch {
-    return []
-  }
-}
+// v7.28 修复：后端 options 是 JSONType 列，下发到前端是数组；旧的 JSON.parse(数组)
+// 会先 toString 再解析必然抛异常，被 catch 静默吞成 [] → 选择题选项整个不渲染。
+// 归一逻辑收口到 utils/options.js 单一来源，键仍为位置字母 A/B/C，判分口径不变。
+import { normalizeOptions } from '../utils/options'
+const getOptions = normalizeOptions
 
 const selectOption = (key) => {
   answers.value[currentQuestion.value.id] = key

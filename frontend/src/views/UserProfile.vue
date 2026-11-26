@@ -54,7 +54,7 @@
 
       <div class="form-card">
         <h3>钱包与积分</h3>
-        <p class="hint">竞赛、PK 对战、悬赏领取都需要积分，可在钱包页充值</p>
+        <p class="hint">赏金钱包用于：教师发布竞赛/悬赏时托管冠军奖金，以及接收采纳投稿、比赛夺冠发来的积分。学生报名参赛与 PK 对战本身不消耗积分。</p>
         <div style="display:flex; gap:10px;">
           <el-button type="warning" :icon="Wallet" @click="$router.push('/bounties/wallet')">打开积分钱包 / 充值</el-button>
         </div>

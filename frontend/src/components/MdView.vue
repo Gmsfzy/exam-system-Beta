@@ -24,12 +24,21 @@ import katex from 'katex'
 import 'katex/dist/katex.min.css'
 // v7.24 化学式：KaTeX mhchem 扩展，$\ce{H2SO4}$ / $\ce{CO2 + H2O -> H2CO3}$ 直接渲染
 import 'katex/contrib/mhchem'
+// v7.28 Obsidian 式双链解析（只在调用方传了 wikiIndex 时生效）
+import { renderWikiLinks, stripFrontmatter } from '../utils/wiki'
 
 const props = defineProps({
   content: { type: String, default: '' },
   // 字号倍率（查看窗口右上角 A-/A+ 传进来，1 为原始大小）
   fontScale: { type: Number, default: 1 },
+  // v7.28 Obsidian 式双链：传 { 标题: id } 索引才启用 [[...]] 解析。
+  // 默认 null 不开，保证教案/讲义/心得等其它调用方渲染结果一字不变。
+  wikiIndex: { type: Object, default: null },
+  // v7.34 嵌入：笔记附件清单 [{ name, url }]，用于把 ![[图片名]] 解析成图片
+  attachments: { type: Array, default: null },
 })
+
+const emit = defineEmits(['wiki-open', 'wiki-hover', 'wiki-leave'])
 
 const rootEl = ref(null)
 const html = ref('')
@@ -45,7 +54,7 @@ const PURIFY_CONFIG = {
   ADD_ATTR: ['target', 'rel', 'src', 'srcset', 'alt', 'title', 'width', 'height',
              'controls', 'autoplay', 'loop', 'muted', 'poster', 'preload',
              'frameborder', 'allow', 'allowfullscreen', 'referrerpolicy',
-             'colspan', 'rowspan', 'align', 'loading', 'decoding', 'style', 'class', 'id'],
+             'colspan', 'rowspan', 'align', 'loading', 'decoding', 'style', 'class', 'id', 'role'],
   ALLOWED_URI_REGEXP: /^(?:(?:https?|mailto|tel):|data:image\/|\/(?!\/))/i,
 }
 
@@ -163,14 +172,99 @@ md.renderer.rules.fence = (tokens, idx) => {
     + `<code class="lang-${escapeHtml(info || 'text')}">${highlight(body, info)}</code></pre></div>`
 }
 
+// ── v7.34 嵌入：![[图片]] 直接显示；![[笔记标题]] 渲染成可点的嵌入卡 ──
+const IMG_EXT_RE = /\.(png|jpe?g|gif|webp|svg|bmp)$/i
+
+function renderEmbeds(text) {
+  if (!text.includes('![[')) return text
+  const list = props.attachments || []
+  return text.replace(/!\[\[([^\]\|#]{1,200})(?:\|([^\]]{1,200}))?\]\]/g, (raw, target, alt) => {
+    const t = String(target || '').trim()
+    if (!t) return raw
+    const label = escapeHtml((alt || t).trim())
+    let url = /^\/uploads\//.test(t) ? t : ''
+    if (!url && list.length) {
+      const hit = list.find((a) => {
+        const nm = String(a.name || a.filename || '').split(/[\\/]/).pop()
+        return nm === t || String(a.url || '').endsWith('/' + t)
+      })
+      if (hit) url = hit.url
+    }
+    if (!url && IMG_EXT_RE.test(t)) url = '/uploads/' + t.replace(/^\/+/, '')
+    if (url) {
+      return `<img class="md-embed" src="${escapeHtml(url)}" alt="${label}" loading="lazy" />`
+    }
+    return `<span class="wiki-embed-note" role="link" data-wiki="${escapeHtml(t)}"`
+      + ` title="嵌入笔记：${escapeHtml(t)}">📄 ${label}</span>`
+  })
+}
+
+// ── v7.34 Callout：> [!note] 标题 + 后续 > 行 ──
+// 用哨兵占位、渲染完再回填：不能直接把 <div> 塞进 markdown 源里，否则 innerHTML
+// 里的空行会让 markdown-it 提前结束 HTML 块，内部段落被二次包一层 <p>。
+const CALLOUT_ALIAS = {
+  note: 'note', abstract: 'abstract', summary: 'abstract', info: 'info', todo: 'todo',
+  tip: 'tip', hint: 'tip', success: 'success', check: 'success', question: 'question',
+  help: 'question', warning: 'warning', caution: 'warning', attention: 'warning',
+  failure: 'failure', fail: 'failure', missing: 'failure', danger: 'danger',
+  error: 'danger', bug: 'bug', example: 'example', quote: 'quote', cite: 'quote',
+}
+const CALLOUT_ICON = {
+  note: '📝', abstract: '📋', info: 'ℹ️', todo: '☑️', tip: '💡', success: '✅',
+  question: '❓', warning: '⚠️', failure: '❌', danger: '⛔', bug: '🐞',
+  example: '🧪', quote: '❝',
+}
+let calloutStore = []
+
+function extractCallouts(text) {
+  const lines = String(text).split('\n')
+  const out = []
+  let i = 0
+  while (i < lines.length) {
+    const m = /^>\s*\[!(\w+)\][+-]?\s*(.*)$/.exec(lines[i])
+    if (!m) { out.push(lines[i]); i += 1; continue }
+    const type = CALLOUT_ALIAS[m[1].toLowerCase()] || 'note'
+    const title = m[2].trim()
+    const inner = []
+    i += 1
+    while (i < lines.length && /^>/.test(lines[i])) {
+      inner.push(lines[i].replace(/^>\s?/, ''))
+      i += 1
+    }
+    const idx = calloutStore.push({ type, title, html: md.render(inner.join('\n')) }) - 1
+    // 前后留空行：markdown-it 的 HTML 块会一直吃到空行，不留空会把后面的正文一起吞进去
+    out.push('')
+    out.push(`<div data-callout="${idx}"></div>`)
+    out.push('')
+  }
+  return out.join('\n')
+}
+
+function renderCallouts(out) {
+  return out.replace(/<div data-callout="(\d+)"><\/div>/g, (raw, i) => {
+    const c = calloutStore[Number(i)]
+    if (!c) return ''
+    return `<div class="callout callout-${c.type}">`
+      + `<div class="callout-title">${CALLOUT_ICON[c.type] || '📝'} `
+      + `${escapeHtml(c.title || (c.type[0].toUpperCase() + c.type.slice(1)))}</div>`
+      + `<div class="callout-body">${c.html}</div></div>`
+  })
+}
+
 function build() {
-  const raw = props.content || ''
+  // v7.34 属性块不进入预览：YAML frontmatter 属于元信息，渲染成正文只会是一屏源码
+  const raw = stripFrontmatter(props.content || '')
   mmStore.clear()
+  calloutStore = []
   if (!raw.trim()) { html.value = ''; return }
   let out
   try {
-    const { text, store } = extractMath(raw)
-    out = renderMath(store)(md.render(text))
+    // 先解析嵌入，再双链（两者语法前缀不同，互不干扰），最后数学哨兵与渲染
+    const withEmbeds = renderEmbeds(raw)
+    const withWiki = props.wikiIndex ? renderWikiLinks(withEmbeds, props.wikiIndex) : withEmbeds
+    const { text, store } = extractMath(withWiki)
+    const withCallouts = extractCallouts(text)
+    out = renderCallouts(renderMath(store)(md.render(withCallouts)))
   } catch (e) {
     out = `<p>${escapeHtml(raw)}</p>`      // 解析异常绝不丢内容，回落转义纯文本
   }
@@ -276,8 +370,19 @@ function bindZoom(box) {
   apply()
 }
 
-// 复制按钮：事件委托，避免每次重建 HTML 都要重新绑一批监听
+// 复制按钮与双链：同一处事件委托，避免每次重建 HTML 都要重新绑一批监听
 function onBodyClick(e) {
+  // v7.28 双链跳转：命中已有笔记交给页面切档，未创建的目标也抛出去（由页面决定建笔记）
+  const wiki = e.target && e.target.closest && e.target.closest('.wiki-link, .wiki-embed-note')
+  if (wiki) {
+    const t = wiki.getAttribute('data-wiki') || ''
+    if (t) emit('wiki-open', {
+      title: t,
+      anchor: wiki.getAttribute('data-anchor') || '',
+      missing: wiki.classList.contains('wiki-missing'),
+    })
+    return
+  }
   const btn = e.target.closest && e.target.closest('.code-copy')
   if (!btn) return
   const pre = btn.parentElement && btn.parentElement.querySelector('code')
@@ -302,20 +407,43 @@ function legacyCopy(text, done) {
   document.body.removeChild(ta)
 }
 
+// v7.34 悬停预览：鼠标进入/离开双链时通知页面显示笔记摘要浮层
+function onBodyOver(e) {
+  const el = e.target && e.target.closest && e.target.closest('.wiki-link, .wiki-embed-note')
+  if (!el) return
+  emit('wiki-hover', {
+    title: el.getAttribute('data-wiki') || '',
+    missing: el.classList.contains('wiki-missing'),
+  })
+}
+
+function onBodyOut(e) {
+  const el = e.target && e.target.closest && e.target.closest('.wiki-link, .wiki-embed-note')
+  if (el) emit('wiki-leave')
+}
+
 onMounted(async () => {
   build()
   await nextTick()
   await mountMermaid()
-  rootEl.value && rootEl.value.addEventListener('click', onBodyClick)
+  if (rootEl.value) {
+    rootEl.value.addEventListener('click', onBodyClick)
+    rootEl.value.addEventListener('mouseover', onBodyOver)
+    rootEl.value.addEventListener('mouseout', onBodyOut)
+  }
 })
 onBeforeUnmount(() => {
-  rootEl.value && rootEl.value.removeEventListener('click', onBodyClick)
+  if (rootEl.value) {
+    rootEl.value.removeEventListener('click', onBodyClick)
+    rootEl.value.removeEventListener('mouseover', onBodyOver)
+    rootEl.value.removeEventListener('mouseout', onBodyOut)
+  }
   // 关窗口也要解绑：拖动监听挂在 window 上，不解就会随每次开合累积
   rootEl.value && rootEl.value.querySelectorAll('.mm-box').forEach((b) => {
     b._teardown && b._teardown()
   })
 })
-watch(() => props.content, async () => {
+watch(() => [props.content, props.wikiIndex, props.attachments], async () => {
   // 换文档：旧的窗口级拖动监听要先解掉，否则每次切换都多留一对 handler
   rootEl.value && rootEl.value.querySelectorAll('.mm-box').forEach((b) => {
     b._teardown && b._teardown()
@@ -403,5 +531,53 @@ watch(() => props.content, async () => {
 }
 .md-body :deep(.mm-inner svg) { max-width: none; }
 .md-body :deep(.mm-fail .code-box) { padding-top: 10px; }
+/* v7.28 Obsidian 式双链：已存在青蓝可点，待创建置灰加虚线 */
+.md-body :deep(.wiki-link) {
+  color: #0891b2; cursor: pointer; border-bottom: 1px solid transparent;
+}
+.md-body :deep(.wiki-link:hover) { border-bottom-color: #0891b2; }
+.md-body :deep(.wiki-missing), .md-body :deep(.wiki-missing:hover) {
+  color: var(--el-text-color-secondary, #909399); border-bottom: 1px dashed var(--el-border-color, #dcdfe6);
+}
+/* v7.34 嵌入图片与嵌入笔记卡 */
+.md-body :deep(img.md-embed) {
+  display: block; max-width: 100%; margin: 8px auto; border-radius: 8px;
+  border: 1px solid var(--el-border-color-lighter, #ebeef5);
+}
+.md-body :deep(.wiki-embed-note) {
+  display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; margin: 0 2px;
+  border: 1px solid rgba(6, 182, 212, .35); border-radius: 6px; background: rgba(6, 182, 212, .08);
+  color: #0891b2; cursor: pointer; font-size: .95em;
+}
+.md-body :deep(.wiki-embed-note:hover) { background: rgba(6, 182, 212, .16); }
+/* v7.34 Callout 提示块 */
+.md-body :deep(.callout) {
+  margin: 10px 0; border-left: 4px solid #06b6d4; border-radius: 6px;
+  background: rgba(6, 182, 212, .08); padding: 8px 12px;
+}
+.md-body :deep(.callout-title) { font-weight: 700; font-size: .95em; margin-bottom: 4px; color: #0e7490; }
+.md-body :deep(.callout-body > :first-child) { margin-top: 0; }
+.md-body :deep(.callout-body > :last-child) { margin-bottom: 0; }
+.md-body :deep(.callout-tip) { border-left-color: #14b8a6; background: rgba(20, 184, 166, .09); }
+.md-body :deep(.callout-tip .callout-title) { color: #0f766e; }
+.md-body :deep(.callout-success) { border-left-color: #22c55e; background: rgba(34, 197, 94, .09); }
+.md-body :deep(.callout-success .callout-title) { color: #15803d; }
+.md-body :deep(.callout-warning) { border-left-color: #f59e0b; background: rgba(245, 158, 11, .1); }
+.md-body :deep(.callout-warning .callout-title) { color: #b45309; }
+.md-body :deep(.callout-danger), .md-body :deep(.callout-failure) {
+  border-left-color: #ef4444; background: rgba(239, 68, 68, .09);
+}
+.md-body :deep(.callout-danger .callout-title), .md-body :deep(.callout-failure .callout-title) { color: #b91c1c; }
+.md-body :deep(.callout-question) { border-left-color: #8b5cf6; background: rgba(139, 92, 246, .09); }
+.md-body :deep(.callout-question .callout-title) { color: #6d28d9; }
+.md-body :deep(.callout-quote), .md-body :deep(.callout-abstract) {
+  border-left-color: #94a3b8; background: rgba(148, 163, 184, .12);
+}
+.md-body :deep(.callout-quote .callout-title), .md-body :deep(.callout-abstract .callout-title) { color: #475569; }
+.md-body :deep(.callout-example) { border-left-color: #0ea5e9; background: rgba(14, 165, 233, .09); }
+.md-body :deep(.callout-example .callout-title) { color: #0369a1; }
+.md-body :deep(.callout-bug) { border-left-color: #f43f5e; background: rgba(244, 63, 94, .09); }
+.md-body :deep(.callout-todo) { border-left-color: #6366f1; background: rgba(99, 102, 241, .09); }
+.md-body :deep(.callout-info) { border-left-color: #3b82f6; background: rgba(59, 130, 246, .09); }
 .md-empty { color: #909399; }
 </style>

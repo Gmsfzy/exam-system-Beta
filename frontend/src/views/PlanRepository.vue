@@ -3,7 +3,7 @@
     <div class="page-header">
       <div>
         <h1 class="page-title">学习规划仓</h1>
-        <p class="page-subtitle">全量专业与课程随取随用：挑素材、选模板，一键生成自己的学习路径</p>
+        <p class="page-subtitle">不会规划也能开始：按学段选一套学习架构，导入即生成你的学习计划</p>
       </div>
       <div class="header-actions">
         <el-button type="primary" @click="openCreate()">
@@ -13,6 +13,101 @@
     </div>
 
     <el-tabs v-model="activeTab" @tab-change="onTabChange">
+      <!-- ── 学习架构（按学段分类）────────────────────────── -->
+      <el-tab-pane label="学习架构" name="frameworks">
+        <div class="framework-guide">
+          <span class="fg-step"><b>1</b> 选学段</span>
+          <span class="fg-arrow">→</span>
+          <span class="fg-step"><b>2</b> 选学科/专业</span>
+          <span class="fg-arrow">→</span>
+          <span class="fg-step"><b>3</b> 导入架构并设置周投入</span>
+          <span class="fg-tip">只提供阶段骨架，不含具体讲义；导入后会按你的时间自动排好起止日期</span>
+        </div>
+        <div class="segment-row">
+          <div v-for="c in categories" :key="c.key"
+            :class="['seg-chip', { active: activeCategory === c.key }]"
+            @click="switchCategory(c.key)">
+            {{ c.label }}<span class="seg-count">{{ c.count }}</span>
+          </div>
+          <el-button class="add-subject-btn" text type="primary" @click="openSubjectDlg()">
+            <el-icon style="margin-right: 4px"><Plus /></el-icon>添加学科/专业
+          </el-button>
+        </div>
+
+        <div v-loading="subjectLoading" class="subject-row">
+          <span :class="['subject-chip', { active: !activeSubjectId }]" @click="selectSubject(null)">
+            全部学科
+          </span>
+          <span v-for="s in subjects" :key="s.id"
+            :class="['subject-chip', { active: activeSubjectId === s.id }]"
+            @click="selectSubject(s.id)">
+            {{ s.name }}<em class="chip-count">{{ s.templates_count }}</em>
+            <span v-if="s.is_mine" class="chip-del" title="删除该学科" @click.stop="removeSubject(s)">×</span>
+          </span>
+          <span v-if="!subjectLoading && !subjects.length" class="subject-empty">
+            该分类还没有学科，点右上角「添加学科/专业」
+          </span>
+        </div>
+
+        <div class="filter-row fw-filter">
+          <el-input v-model="frameworkQ" placeholder="搜索架构名称 / 简介" clearable style="width: 240px"
+                    :prefix-icon="Search" @change="loadFrameworks" @clear="loadFrameworks" />
+          <el-select v-model="frameworkSource" style="width: 150px">
+            <el-option label="全部来源" value="all" />
+            <el-option label="系统内置" value="builtin" />
+            <el-option label="我的架构" value="mine" />
+          </el-select>
+          <span class="filter-count">共 {{ shownFrameworks.length }} 套学习架构</span>
+        </div>
+
+        <div v-loading="frameworkLoading">
+          <el-empty v-if="!frameworkLoading && !shownFrameworks.length" :description="emptyFrameworkText">
+            <el-button type="primary" @click="createFrameworkForCurrent">为当前分类创建学习架构</el-button>
+          </el-empty>
+          <div v-else class="tpl-grid">
+            <div v-for="t in shownFrameworks" :key="t.id" class="tpl-card">
+              <div class="tc-top">
+                <span class="tc-title">{{ t.title }}</span>
+                <el-tag v-if="t.is_builtin" size="small" type="success" effect="plain">内置</el-tag>
+              </div>
+              <p class="tc-desc">{{ t.description || '暂无简介' }}</p>
+              <div v-if="t.stages?.length" class="tc-stages">
+                <div v-for="(s, i) in t.stages" :key="i" class="tc-stage">
+                  <span class="ts-no">{{ i + 1 }}</span>
+                  <span class="ts-name">{{ s.title }}</span>
+                  <span class="ts-min">{{ fmtStageHours(s.minutes) }}</span>
+                </div>
+                <span v-if="t.stages_more" class="ts-more">还有 {{ t.stages_more }} 个阶段，点「详情」查看全部</span>
+              </div>
+              <div class="tc-tags">
+                <el-tag size="small" effect="plain">{{ t.category_label }}</el-tag>
+                <el-tag v-if="t.subject_name" size="small" effect="plain" type="info">{{ t.subject_name }}</el-tag>
+                <el-tag v-if="t.is_mine" size="small" type="warning" effect="plain">我的</el-tag>
+              </div>
+              <div class="tc-meta">
+                <span>{{ t.items_count }} 个阶段</span>
+                <span>建议投入约 {{ formatMinutes(t.total_minutes) }}</span>
+                <span>被使用 {{ t.use_count }} 次</span>
+              </div>
+              <div class="tc-footer">
+                <span class="tc-owner">
+                  {{ t.is_builtin ? '系统内置框架' : (t.is_mine ? '我的模板' : '来自 ' + (t.owner_name || '-')) }}
+                </span>
+                <div class="tc-ops">
+                  <el-button size="small" text @click="viewTemplate(t)">详情</el-button>
+                  <template v-if="t.is_mine">
+                    <el-button size="small" text type="primary" @click="openEdit(t)">编辑</el-button>
+                    <el-button size="small" text type="danger" @click="removeTemplate(t)">删除</el-button>
+                  </template>
+                  <el-button v-else size="small" text @click="forkTemplate(t)">复制</el-button>
+                  <el-button size="small" type="primary" @click="askUse(t)">使用</el-button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </el-tab-pane>
+
       <!-- ── 专业课程库 ───────────────────────────────────── -->
       <el-tab-pane label="专业课程库" name="catalog">
         <div class="stat-row">
@@ -63,7 +158,7 @@
         </div>
       </el-tab-pane>
 
-      <!-- ── 模板库 / 我的模板 ────────────────────────────── -->
+      <!-- ── 模板广场 / 我的模板 ──────────────────────────── -->
       <el-tab-pane v-for="tab in listTabs" :key="tab.name" :label="tab.label" :name="tab.name">
         <div class="filter-row">
           <el-input
@@ -94,9 +189,12 @@
               </div>
               <p class="tc-desc">{{ t.description || '暂无简介' }}</p>
               <div class="tc-tags">
-                <el-tag size="small" effect="plain">
+                <el-tag v-if="t.is_framework" size="small" effect="plain" type="success">学习架构</el-tag>
+                <el-tag v-else size="small" effect="plain">
                   {{ t.template_type === 'structured' ? '结构化' : '非结构化' }}
                 </el-tag>
+                <el-tag size="small" effect="plain">{{ t.category_label }}</el-tag>
+                <el-tag v-if="t.subject_name" size="small" type="info" effect="plain">{{ t.subject_name }}</el-tag>
                 <el-tag v-if="t.major_name" size="small" effect="plain">{{ t.major_name }}</el-tag>
                 <el-tag size="small" type="warning" effect="plain">{{ diffLabel(t.difficulty) }}</el-tag>
               </div>
@@ -107,7 +205,7 @@
               </div>
               <div class="tc-footer">
                 <span class="tc-owner">
-                  {{ t.is_mine ? '我的模板' : '来自 ' + (t.owner_name || '-') }} · 被使用 {{ t.use_count }} 次
+                  {{ t.is_mine ? '我的模板' : (t.is_builtin ? '系统内置框架' : '来自 ' + (t.owner_name || '-')) }} · 被使用 {{ t.use_count }} 次
                 </span>
                 <div class="tc-ops">
                   <el-button size="small" text @click="viewTemplate(t)">详情</el-button>
@@ -129,8 +227,10 @@
       <template v-if="detail">
         <p class="detail-desc">{{ detail.description || '暂无简介' }}</p>
         <div class="detail-meta">
+          <el-tag size="small" effect="plain">{{ detail.category_label }}</el-tag>
+          <el-tag v-if="detail.subject_name" size="small" type="info" effect="plain">{{ detail.subject_name }}</el-tag>
           <el-tag size="small" effect="plain">{{ detail.major_name || '未关联专业' }}</el-tag>
-          <el-tag size="small" effect="plain">{{ detail.template_type === 'structured' ? '结构化' : '非结构化' }}</el-tag>
+          <el-tag v-if="detail.is_framework" size="small" type="success" effect="plain">学习架构（仅框架）</el-tag>
           <el-tag size="small" type="warning" effect="plain">{{ diffLabel(detail.difficulty) }}</el-tag>
           <span>{{ detail.items_count }} 个条目</span>
           <span>约 {{ formatMinutes(detail.total_minutes) }}</span>
@@ -145,7 +245,7 @@
                 <el-tag v-if="!it.required" size="small" type="info">选修</el-tag>
               </div>
               <div class="di-meta">
-                <span>约 {{ it.estimated_minutes || 60 }} 分钟</span>
+                <span>建议约 {{ it.estimated_minutes || 60 }} 分钟</span>
                 <el-link v-if="it.url" type="primary" :href="it.url" target="_blank" rel="noopener">打开外链</el-link>
                 <el-link v-if="it.file_url" type="primary" :href="it.file_url" target="_blank" rel="noopener">下载附件</el-link>
               </div>
@@ -161,21 +261,71 @@
     </el-drawer>
 
     <!-- ── 使用模板（生成个人路径）────────────────────────── -->
-    <el-dialog v-model="useDlg" title="使用模板生成学习路径" width="460px">
+    <el-dialog v-model="useDlg" title="使用模板生成学习计划" width="520px">
       <el-form label-width="90px">
-        <el-form-item label="所属专业" required>
+        <el-form-item v-if="!useTarget?.is_framework" label="所属专业" required>
           <el-select v-model="useMajorId" placeholder="选择专业" filterable style="width: 100%">
             <el-option v-for="m in majors" :key="m.id" :label="m.name" :value="m.id" />
           </el-select>
         </el-form-item>
-        <el-form-item label="路径标题">
+        <el-form-item label="计划标题">
           <el-input v-model="useTitle" maxlength="100" placeholder="留空则沿用模板标题" />
         </el-form-item>
+        <template v-if="useTarget?.is_framework">
+          <el-form-item label="开始日期">
+            <el-date-picker v-model="useStartDate" type="date" value-format="YYYY-MM-DD"
+                            placeholder="默认今天" style="width: 100%" />
+          </el-form-item>
+          <el-form-item label="每周投入">
+            <el-input-number v-model="useWeeklyHours" :min="1" :max="80" :step="1" />
+            <span class="form-inline-tip">小时 / 周，按真实可支配时间填</span>
+          </el-form-item>
+        </template>
       </el-form>
-      <p class="form-hint">生成的是你自己的独立路径草稿，可在「专业路径」里继续调整节点。</p>
+      <div v-if="usePreview" class="use-preview">
+        <div class="up-sum">
+          <span>{{ usePreview.stages.length }} 个阶段</span>
+          <span>约 {{ usePreview.total_hours }} 小时</span>
+          <span>预计 {{ usePreview.weeks }} 周 · {{ usePreview.end_date }} 完成</span>
+        </div>
+        <div class="up-stages">
+          <div v-for="(s, i) in usePreview.stages" :key="i" class="up-stage">
+            <span class="ups-week">第{{ s.start_week }}-{{ s.end_week }}周</span>
+            <span class="ups-title">{{ s.title }}</span>
+            <span class="ups-date">{{ s.start_date.slice(5) }} ~ {{ s.end_date.slice(5) }}</span>
+          </div>
+        </div>
+      </div>
+      <p class="form-hint">
+        <template v-if="useTarget?.is_framework">
+          学习架构只包含阶段与模块骨架，生成后会放进你的「自由学习空间」，可按自己的进度补充资料。
+        </template>
+        <template v-else>
+          生成的是你自己的独立路径草稿，可在「专业路径」里继续调整节点。
+        </template>
+      </p>
       <template #footer>
         <el-button @click="useDlg = false">取消</el-button>
-        <el-button type="primary" :loading="using" @click="doUse">生成路径</el-button>
+        <el-button type="primary" :loading="using" @click="doUse">生成计划</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- ── 添加学科/专业 ──────────────────────────────────── -->
+    <el-dialog v-model="subjectDlg" title="添加学科/专业" width="420px">
+      <el-form label-width="80px">
+        <el-form-item label="所属分类" required>
+          <el-select v-model="subjectForm.category" style="width: 100%" @change="loadEditorSubjects(subjectForm.category)">
+            <el-option v-for="c in categories" :key="c.key" :label="c.label" :value="c.key" />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="名称" required>
+          <el-input v-model="subjectForm.name" maxlength="50" placeholder="如：数据结构、考研数学、电工证" />
+        </el-form-item>
+      </el-form>
+      <p class="form-hint">添加后即可在该分类下创建学习架构；学科只属于你自己，不会影响他人目录。</p>
+      <template #footer>
+        <el-button @click="subjectDlg = false">取消</el-button>
+        <el-button type="primary" :loading="subjectSaving" @click="saveSubject">添加</el-button>
       </template>
     </el-dialog>
 
@@ -186,12 +336,33 @@
           <el-form-item label="模板标题" required>
             <el-input v-model="editor.form.title" maxlength="100" placeholder="如：数据结构期末冲刺路线" />
           </el-form-item>
-          <el-form-item label="所属专业">
-            <el-select v-model="editor.form.major_id" placeholder="可不选（跨专业通用）" clearable style="width: 100%">
+          <el-form-item label="所属分类">
+            <el-select v-model="editor.form.category" style="width: 100%" @change="onEditorCategoryChange">
+              <el-option v-for="c in categories" :key="c.key" :label="c.label" :value="c.key" />
+            </el-select>
+          </el-form-item>
+          <el-form-item label="学科/专业">
+            <div class="subject-pick">
+              <el-select v-model="editor.form.subject_id" placeholder="可选择或先添加学科" clearable filterable style="flex: 1">
+                <el-option v-for="s in editorSubjects" :key="s.id" :label="s.name" :value="s.id" />
+              </el-select>
+              <el-button size="small" text type="primary" @click="openSubjectDlg(editor.form.category)">添加</el-button>
+            </div>
+          </el-form-item>
+          <el-form-item label="关联专业">
+            <el-select v-model="editor.form.major_id" placeholder="仅大学专业库需要（可不选）" clearable filterable style="width: 100%">
               <el-option v-for="m in majors" :key="m.id" :label="m.name" :value="m.id" />
             </el-select>
           </el-form-item>
-          <el-form-item label="模板类型">
+          <el-form-item label="模板形态">
+            <el-switch
+              v-model="editor.form.is_framework"
+              active-text="学习架构"
+              inactive-text="素材模板"
+              @change="onFrameworkChange"
+            />
+          </el-form-item>
+          <el-form-item v-if="!editor.form.is_framework" label="模板类型">
             <el-radio-group v-model="editor.form.template_type">
               <el-radio-button value="structured">结构化</el-radio-button>
               <el-radio-button value="unstructured">非结构化</el-radio-button>
@@ -215,17 +386,23 @@
           </el-form-item>
         </div>
         <el-form-item label="模板简介">
-          <el-input v-model="editor.form.description" type="textarea" :rows="2" maxlength="500" show-word-limit />
+          <el-input v-model="editor.form.description" type="textarea" :rows="2" maxlength="500" show-word-limit
+            :placeholder="editor.form.is_framework ? '说明这套架构适合谁、覆盖哪个阶段，不要写具体知识点' : '这套模板适合谁、解决什么问题'" />
         </el-form-item>
       </el-form>
 
       <div class="editor-items-head">
-        <span class="ei-title">学习条目（顺序即学习顺序）</span>
+        <span class="ei-title">
+          {{ editor.form.is_framework ? '阶段/模块（顺序即学习顺序，只写框架）' : '学习条目（顺序即学习顺序）' }}
+        </span>
         <el-button size="small" type="primary" plain @click="openItemDlg">
-          <el-icon style="margin-right: 4px"><Plus /></el-icon>添加条目
+          <el-icon style="margin-right: 4px"><Plus /></el-icon>
+          {{ editor.form.is_framework ? '添加阶段' : '添加条目' }}
         </el-button>
       </div>
-      <el-empty v-if="!editor.items.length" description="还没有条目，先添加课程/章节/外链/富文本/附件" :image-size="70" />
+      <el-empty v-if="!editor.items.length"
+        :description="editor.form.is_framework ? '还没有阶段，先添加一个阶段（只写目标与产出）' : '还没有条目，先添加课程/章节/外链/富文本/附件'"
+        :image-size="70" />
       <div v-else class="editor-items">
         <div v-for="(it, i) in editor.items" :key="i" class="ei-row">
           <span class="ei-order">{{ i + 1 }}</span>
@@ -248,9 +425,9 @@
     </el-dialog>
 
     <!-- ── 添加条目 ───────────────────────────────────────── -->
-    <el-dialog v-model="itemDlg" title="添加学习条目" width="560px" append-to-body>
+    <el-dialog v-model="itemDlg" :title="editor.form.is_framework ? '添加阶段/模块' : '添加学习条目'" width="560px" append-to-body>
       <el-form label-width="90px">
-        <el-form-item label="条目类型">
+        <el-form-item v-if="!editor.form.is_framework" label="条目类型">
           <el-radio-group v-model="itemForm.item_type" @change="resetItemPickers">
             <el-radio-button value="course">课程</el-radio-button>
             <el-radio-button value="chapter">章节</el-radio-button>
@@ -261,54 +438,68 @@
           </el-radio-group>
         </el-form-item>
 
-        <el-form-item v-if="['course', 'chapter', 'knowledge_point'].includes(itemForm.item_type)" label="专业">
-          <el-select v-model="picker.majorId" filterable placeholder="选择专业" style="width: 100%" @change="loadPickerCourses">
-            <el-option v-for="m in majors" :key="m.id" :label="m.name" :value="m.id" />
-          </el-select>
-        </el-form-item>
-        <el-form-item v-if="['course', 'chapter', 'knowledge_point'].includes(itemForm.item_type)" label="课程" required>
-          <el-select v-model="picker.courseId" filterable placeholder="选择课程" style="width: 100%"
-            :disabled="!picker.majorId" @change="loadPickerChapters">
-            <el-option v-for="c in picker.courses" :key="c.id" :label="c.name" :value="c.id" />
-          </el-select>
-        </el-form-item>
-        <el-form-item v-if="['chapter', 'knowledge_point'].includes(itemForm.item_type)" label="章节" required>
-          <el-select v-model="picker.chapterId" filterable placeholder="选择章节" style="width: 100%"
-            :disabled="!picker.courseId" @change="loadPickerKps">
-            <el-option v-for="c in picker.chapters" :key="c.id" :label="c.name" :value="c.id" />
-          </el-select>
-        </el-form-item>
-        <el-form-item v-if="itemForm.item_type === 'knowledge_point'" label="知识点" required>
-          <el-select v-model="picker.kpId" filterable placeholder="选择知识点" style="width: 100%"
-            :disabled="!picker.chapterId">
-            <el-option v-for="k in picker.kps" :key="k.id" :label="k.name" :value="k.id" />
-          </el-select>
-        </el-form-item>
+        <!-- 学习架构：只写阶段框架 -->
+        <template v-if="itemForm.item_type === 'module'">
+          <el-form-item label="阶段名称" required>
+            <el-input v-model="itemForm.title" maxlength="200" placeholder="如：第1阶段 · 基础梳理（4周）" />
+          </el-form-item>
+          <el-form-item label="框架说明" required>
+            <el-input v-model="itemForm.content" type="textarea" :rows="5" maxlength="2000" show-word-limit
+              placeholder="写清这一阶段的目标、重点与产出，不要写具体讲义或知识点&#10;例：目标：完成一轮通读；产出：各科框架笔记" />
+          </el-form-item>
+        </template>
 
-        <el-form-item v-if="itemForm.item_type === 'link'" label="链接地址" required>
-          <el-input v-model="itemForm.url" placeholder="https://..." maxlength="500" />
-        </el-form-item>
-        <el-form-item v-if="itemForm.item_type === 'text'" label="文字内容" required>
-          <el-input v-model="itemForm.content" type="textarea" :rows="4" maxlength="5000" show-word-limit
-            placeholder="写清这一步要学什么、看哪些要点" />
-        </el-form-item>
-        <el-form-item v-if="itemForm.item_type === 'file'" label="附件" required>
-          <el-upload :show-file-list="false" :http-request="uploadItemFile">
-            <el-button size="small" :loading="itemUploading">
-              {{ itemForm.file_name ? '重新上传' : '选择文件上传' }}
-            </el-button>
-          </el-upload>
-          <div v-if="itemForm.file_name" class="form-hint">
-            已上传：{{ itemForm.original_name || itemForm.file_name }}
-            <el-link type="primary" :href="'/uploads/' + itemForm.file_name" target="_blank" rel="noopener">查看</el-link>
-          </div>
-        </el-form-item>
+        <template v-else>
+          <el-form-item v-if="['course', 'chapter', 'knowledge_point'].includes(itemForm.item_type)" label="专业">
+            <el-select v-model="picker.majorId" filterable placeholder="选择专业" style="width: 100%" @change="loadPickerCourses">
+              <el-option v-for="m in majors" :key="m.id" :label="m.name" :value="m.id" />
+            </el-select>
+          </el-form-item>
+          <el-form-item v-if="['course', 'chapter', 'knowledge_point'].includes(itemForm.item_type)" label="课程" required>
+            <el-select v-model="picker.courseId" filterable placeholder="选择课程" style="width: 100%"
+              :disabled="!picker.majorId" @change="loadPickerChapters">
+              <el-option v-for="c in picker.courses" :key="c.id" :label="c.name" :value="c.id" />
+            </el-select>
+          </el-form-item>
+          <el-form-item v-if="['chapter', 'knowledge_point'].includes(itemForm.item_type)" label="章节" required>
+            <el-select v-model="picker.chapterId" filterable placeholder="选择章节" style="width: 100%"
+              :disabled="!picker.courseId" @change="loadPickerKps">
+              <el-option v-for="c in picker.chapters" :key="c.id" :label="c.name" :value="c.id" />
+            </el-select>
+          </el-form-item>
+          <el-form-item v-if="itemForm.item_type === 'knowledge_point'" label="知识点" required>
+            <el-select v-model="picker.kpId" filterable placeholder="选择知识点" style="width: 100%"
+              :disabled="!picker.chapterId">
+              <el-option v-for="k in picker.kps" :key="k.id" :label="k.name" :value="k.id" />
+            </el-select>
+          </el-form-item>
 
-        <el-form-item label="展示标题">
-          <el-input v-model="itemForm.title" maxlength="200" placeholder="留空则用课程/章节/知识点名称" />
-        </el-form-item>
+          <el-form-item v-if="itemForm.item_type === 'link'" label="链接地址" required>
+            <el-input v-model="itemForm.url" placeholder="https://..." maxlength="500" />
+          </el-form-item>
+          <el-form-item v-if="itemForm.item_type === 'text'" label="文字内容" required>
+            <el-input v-model="itemForm.content" type="textarea" :rows="4" maxlength="5000" show-word-limit
+              placeholder="写清这一步要学什么、看哪些要点" />
+          </el-form-item>
+          <el-form-item v-if="itemForm.item_type === 'file'" label="附件" required>
+            <el-upload :show-file-list="false" :http-request="uploadItemFile">
+              <el-button size="small" :loading="itemUploading">
+                {{ itemForm.file_name ? '重新上传' : '选择文件上传' }}
+              </el-button>
+            </el-upload>
+            <div v-if="itemForm.file_name" class="form-hint">
+              已上传：{{ itemForm.original_name || itemForm.file_name }}
+              <el-link type="primary" :href="'/uploads/' + itemForm.file_name" target="_blank" rel="noopener">查看</el-link>
+            </div>
+          </el-form-item>
+
+          <el-form-item label="展示标题">
+            <el-input v-model="itemForm.title" maxlength="200" placeholder="留空则用课程/章节/知识点名称" />
+          </el-form-item>
+        </template>
+
         <el-form-item label="预计分钟">
-          <el-input-number v-model="itemForm.estimated_minutes" :min="5" :max="1200" :step="10" />
+          <el-input-number v-model="itemForm.estimated_minutes" :min="5" :max="6000" :step="10" />
           <el-checkbox v-model="itemForm.required" style="margin-left: 16px">必修</el-checkbox>
         </el-form-item>
       </el-form>
@@ -324,13 +515,100 @@
 import { ref, reactive, computed, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { Plus } from '@element-plus/icons-vue'
+import { Plus, Search } from '@element-plus/icons-vue'
 import request from '../utils/request'
 
 const router = useRouter()
 
-const activeTab = ref('catalog')
+const activeTab = ref('frameworks')
 const majors = ref([])
+
+// ── 学习架构：分类 / 学科 / 框架列表 ─────────────────────
+const DEFAULT_CATEGORIES = [
+  { key: 'university', label: '大学', count: 0 },
+  { key: 'middle', label: '中学', count: 0 },
+  { key: 'primary', label: '小学', count: 0 },
+  { key: 'social', label: '社会学科', count: 0 },
+  { key: 'exam', label: '等级考试', count: 0 },
+]
+const categories = ref(DEFAULT_CATEGORIES.map(c => ({ ...c })))
+const activeCategory = ref('university')
+const subjects = ref([])
+const subjectLoading = ref(false)
+const activeSubjectId = ref(null)
+const frameworkList = ref([])
+const frameworkLoading = ref(false)
+const frameworkQ = ref('')
+const frameworkSource = ref('all')
+
+const shownFrameworks = computed(() => frameworkList.value.filter(t => {
+  if (frameworkSource.value === 'builtin') return !!t.is_builtin
+  if (frameworkSource.value === 'mine') return !!t.is_mine
+  return true
+}))
+
+const emptyFrameworkText = computed(() => {
+  if (frameworkQ.value.trim()) return `没有找到与「${frameworkQ.value.trim()}」匹配的学习架构`
+  if (frameworkSource.value !== 'all') return '当前来源筛选下没有学习架构，换个筛选试试'
+  const subj = subjects.value.find(s => s.id === activeSubjectId.value)
+  if (subj) return `「${subj.name}」还没有学习架构`
+  return '该分类还没有可用的学习架构'
+})
+
+const activeSubjectName = computed(() => {
+  const subj = subjects.value.find(s => s.id === activeSubjectId.value)
+  return subj ? subj.name : ''
+})
+
+const loadCategories = async () => {
+  try {
+    const res = await request.get('/api/learning/plan-templates/categories',
+      { params: { framework: '1' } })
+    const rows = res.data || []
+    if (rows.length) categories.value = rows
+  } catch (e) { /* 拦截器已提示 */ }
+}
+
+const loadSubjects = async (category) => {
+  subjectLoading.value = true
+  try {
+    const res = await request.get('/api/learning/plan-templates/subjects',
+      { params: { category, framework: '1' } })
+    subjects.value = res.data || []
+  } catch (e) { subjects.value = [] }
+  subjectLoading.value = false
+}
+
+const loadFrameworks = async () => {
+  frameworkLoading.value = true
+  try {
+    const res = await request.get('/api/learning/plan-templates', {
+      params: {
+        scope: 'all',
+        framework: '1',
+        category: activeCategory.value,
+        subject_id: activeSubjectId.value || undefined,
+        q: frameworkQ.value.trim() || undefined,
+        per_page: 100,
+      }
+    })
+    frameworkList.value = res.data.items || []
+  } catch (e) { frameworkList.value = [] }
+  frameworkLoading.value = false
+}
+
+const switchCategory = (key) => {
+  if (activeCategory.value === key) return
+  activeCategory.value = key
+  activeSubjectId.value = null
+  loadSubjects(key)
+  loadFrameworks()
+}
+
+const selectSubject = (id) => {
+  activeSubjectId.value = id
+  loadFrameworks()
+}
 
 // ── 专业课程库 ──────────────────────────────────────────
 const catalog = ref({ majors: [], totals: {} })
@@ -366,7 +644,7 @@ const loadCatalog = async () => {
 
 // ── 模板列表 ────────────────────────────────────────────
 const listTabs = [
-  { name: 'market', label: '模板库' },
+  { name: 'market', label: '模板广场' },
   { name: 'mine', label: '我的模板' },
 ]
 const filters = reactive({ q: '', major_id: null, type: '' })
@@ -398,7 +676,75 @@ const loadTemplates = async () => {
 }
 
 const onTabChange = (name) => {
-  if (name !== 'catalog') loadTemplates()
+  if (name === 'catalog') {
+    if (!catalog.value.majors.length) loadCatalog()
+    return
+  }
+  if (name === 'frameworks') {
+    loadFrameworks()
+    return
+  }
+  loadTemplates()
+}
+
+// ── 学科/专业添加 ───────────────────────────────────────
+const subjectDlg = ref(false)
+const subjectSaving = ref(false)
+const subjectForm = reactive({ name: '', category: 'university' })
+const editorSubjects = ref([])
+
+const loadEditorSubjects = async (category) => {
+  if (!category) { editorSubjects.value = []; return }
+  try {
+    const res = await request.get('/api/learning/plan-templates/subjects',
+      { params: { category } })
+    editorSubjects.value = res.data || []
+  } catch (e) { editorSubjects.value = [] }
+}
+
+const openSubjectDlg = (category) => {
+  subjectForm.name = ''
+  subjectForm.category = category || activeCategory.value
+  subjectDlg.value = true
+}
+
+const saveSubject = async () => {
+  const name = subjectForm.name.trim()
+  if (!name) { ElMessage.warning('请填写学科名称'); return }
+  subjectSaving.value = true
+  try {
+    const res = await request.post('/api/learning/plan-templates/subjects', {
+      name, category: subjectForm.category,
+    })
+    ElMessage.success('学科已添加')
+    subjectDlg.value = false
+    if (subjectForm.category === activeCategory.value) {
+      await loadSubjects(activeCategory.value)
+      await loadFrameworks()
+    }
+    if (subjectForm.category === editor.form.category) {
+      await loadEditorSubjects(editor.form.category)
+      if (editor.visible) editor.form.subject_id = res.data.id
+    }
+    loadCategories()
+  } catch (e) { /* 拦截器已提示 */ }
+  subjectSaving.value = false
+}
+
+const removeSubject = async (s) => {
+  try {
+    await ElMessageBox.confirm(
+      `删除学科「${s.name}」？${s.templates_count ? '该学科下还有模板，需先移走模板。' : ''}`,
+      '删除学科', { type: 'warning' })
+  } catch (e) { return }
+  try {
+    await request.delete(`/api/learning/plan-templates/subjects/${s.id}`)
+    ElMessage.success('学科已删除')
+    if (activeSubjectId.value === s.id) activeSubjectId.value = null
+    loadSubjects(activeCategory.value)
+    loadFrameworks()
+    loadCategories()
+  } catch (e) { /* 拦截器已提示 */ }
 }
 
 // ── 详情 ────────────────────────────────────────────────
@@ -418,27 +764,99 @@ const useDlg = ref(false)
 const useTarget = ref(null)
 const useMajorId = ref(null)
 const useTitle = ref('')
+const useStartDate = ref('')
+const useWeeklyHours = ref(10)
+const useDetail = ref(null)
 const using = ref(false)
 
-const askUse = (t) => {
+function todayStr() {
+  const d = new Date()
+  const p = (x) => String(x).padStart(2, '0')
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`
+}
+
+function parseLocalDate(s) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(s || ''))
+  return m ? new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3])) : null
+}
+
+function fmtLocalDate(d) {
+  const p = (x) => String(x).padStart(2, '0')
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`
+}
+
+// 与后端 _framework_schedule 保持同一口径：累计分钟按周向上取整，每阶段至少 1 周
+function buildSchedule(items, startStr, weeklyHours) {
+  const totalMinutes = (items || []).reduce((s, it) => s + (it.estimated_minutes || 0), 0)
+  const perWeek = Math.max(1, Number(weeklyHours) || 10) * 60
+  const start = parseLocalDate(startStr) || parseLocalDate(todayStr())
+  const stages = []
+  let cum = 0
+  let prevEnd = 0
+  ;(items || []).forEach(it => {
+    cum += it.estimated_minutes || 0
+    const endWeek = Math.max(prevEnd + 1, cum ? Math.ceil(cum / perWeek) : prevEnd + 1)
+    stages.push({
+      title: it.title || it.raw_title || '未命名阶段',
+      hours: Math.round(((it.estimated_minutes || 0) / 60) * 10) / 10,
+      start_week: prevEnd + 1,
+      end_week: endWeek,
+      start_date: fmtLocalDate(new Date(start.getFullYear(), start.getMonth(), start.getDate() + prevEnd * 7)),
+      end_date: fmtLocalDate(new Date(start.getFullYear(), start.getMonth(), start.getDate() + endWeek * 7 - 1)),
+    })
+    prevEnd = endWeek
+  })
+  const weeks = prevEnd || 1
+  return {
+    weeks,
+    total_hours: Math.round((totalMinutes / 60) * 10) / 10,
+    end_date: fmtLocalDate(new Date(start.getFullYear(), start.getMonth(), start.getDate() + weeks * 7 - 1)),
+    stages,
+  }
+}
+
+const usePreview = computed(() => {
+  const d = useDetail.value
+  if (!d || !d.is_framework || !(d.items || []).length) return null
+  return buildSchedule(d.items, useStartDate.value, useWeeklyHours.value)
+})
+
+const askUse = async (t) => {
   useTarget.value = t
   useMajorId.value = t.major_id || null
   useTitle.value = ''
+  useStartDate.value = todayStr()
+  useWeeklyHours.value = 10
+  useDetail.value = null
   useDlg.value = true
+  if (!t.is_framework) return
+  // 卡片只带前 6 个阶段预览；排期需要全量条目，打开时补拉一次详情
+  try {
+    if (detail.value && detail.value.id === t.id && detail.value.items) {
+      useDetail.value = detail.value
+    } else {
+      useDetail.value = (await request.get(`/api/learning/plan-templates/${t.id}`)).data
+    }
+  } catch (e) { /* 拉不到详情的降级：不显示排期预览，仍可生成基础计划 */ }
 }
 
 const doUse = async () => {
-  if (!useMajorId.value) {
+  if (!useTarget.value.is_framework && !useMajorId.value) {
     ElMessage.warning('请选择所属专业')
     return
   }
   using.value = true
   try {
-    const res = await request.post(`/api/learning/plan-templates/${useTarget.value.id}/use`, {
-      major_id: useMajorId.value,
+    const payload = {
+      major_id: useMajorId.value || undefined,
       title: useTitle.value || undefined,
-    })
-    ElMessage.success(res.data.message || '已生成学习路径')
+    }
+    if (useTarget.value.is_framework) {
+      payload.start_date = useStartDate.value || undefined
+      payload.weekly_hours = useWeeklyHours.value || undefined
+    }
+    const res = await request.post(`/api/learning/plan-templates/${useTarget.value.id}/use`, payload)
+    ElMessage.success(res.data.message || '已生成学习计划')
     useDlg.value = false
     detailDlg.value = false
     router.push(`/learning/paths/${res.data.path_id}`)
@@ -446,9 +864,20 @@ const doUse = async () => {
   using.value = false
 }
 
+// 内置/他人公开架构不可改：复制成自己的私有副本后再编辑
+const forkTemplate = async (t) => {
+  try {
+    const res = await request.post(`/api/learning/plan-templates/${t.id}/fork`)
+    ElMessage.success(res.data.message || '已复制为我的架构')
+    await loadFrameworks()
+    if (res.data.template) openEdit(res.data.template)
+  } catch (e) { /* 拦截器已提示 */ }
+}
+
 // ── 编辑器 ──────────────────────────────────────────────
 const emptyForm = () => ({
   title: '', description: '', major_id: null,
+  category: 'university', subject_id: null, is_framework: false,
   template_type: 'structured', visibility: 'private',
   difficulty: 'medium', target_hours: null,
 })
@@ -456,7 +885,14 @@ const editor = reactive({ visible: false, id: null, saving: false, form: emptyFo
 
 const openCreate = (preset = {}) => {
   editor.id = null
-  editor.form = { ...emptyForm(), major_id: preset.major_id || null }
+  editor.form = {
+    ...emptyForm(),
+    major_id: preset.major_id || null,
+    category: preset.category || activeCategory.value,
+    subject_id: preset.subject_id || null,
+    is_framework: !!preset.is_framework,
+  }
+  loadEditorSubjects(editor.form.category)
   editor.items = (preset.items || []).map(it => ({
     item_type: it.item_type, title: it.title || '',
     course_id: it.course_id || null, chapter_id: it.chapter_id || null,
@@ -469,6 +905,33 @@ const openCreate = (preset = {}) => {
   editor.visible = true
 }
 
+const createFrameworkForCurrent = () => {
+  openCreate({
+    category: activeCategory.value,
+    subject_id: activeSubjectId.value || null,
+    is_framework: true,
+  })
+}
+
+const onEditorCategoryChange = (category) => {
+  editor.form.subject_id = null
+  loadEditorSubjects(category)
+}
+
+const onFrameworkChange = async (val) => {
+  if (!val) return
+  const others = editor.items.filter(it => it.item_type !== 'module')
+  if (!others.length) return
+  try {
+    await ElMessageBox.confirm(
+      `学习架构只保留阶段/模块条目，现有 ${others.length} 个其他类型条目将被移除，是否继续？`,
+      '切换为学习架构', { type: 'warning' })
+    editor.items = editor.items.filter(it => it.item_type === 'module')
+  } catch (e) {
+    editor.form.is_framework = false
+  }
+}
+
 const openEdit = async (t) => {
   try {
     const res = await request.get(`/api/learning/plan-templates/${t.id}`)
@@ -477,9 +940,12 @@ const openEdit = async (t) => {
     editor.form = {
       title: d.title, description: d.description || '',
       major_id: d.major_id, template_type: d.template_type,
+      category: d.category || 'university', subject_id: d.subject_id,
+      is_framework: !!d.is_framework,
       visibility: d.visibility, difficulty: d.difficulty || 'medium',
       target_hours: d.target_hours,
     }
+    loadEditorSubjects(editor.form.category)
     editor.items = (d.items || []).map(it => ({
       item_type: it.item_type, title: it.raw_title || '',
       course_id: it.course_id, chapter_id: it.chapter_id,
@@ -498,6 +964,10 @@ const saveTemplate = async () => {
     ElMessage.warning('请填写模板标题')
     return
   }
+  if (editor.form.is_framework && !editor.items.length) {
+    ElMessage.warning('学习架构至少需要一个阶段/模块')
+    return
+  }
   editor.saving = true
   const payload = { ...editor.form, items: editor.items }
   try {
@@ -509,7 +979,13 @@ const saveTemplate = async () => {
     ElMessage.success('模板已保存')
     editor.visible = false
     if (activeTab.value === 'catalog') activeTab.value = 'mine'
-    await loadTemplates()
+    loadCategories()
+    if (activeTab.value === 'frameworks') {
+      loadFrameworks()
+      loadSubjects(activeCategory.value)
+    } else {
+      await loadTemplates()
+    }
   } catch (e) { /* 拦截器已提示 */ }
   editor.saving = false
 }
@@ -517,13 +993,19 @@ const saveTemplate = async () => {
 const removeTemplate = async (t) => {
   try {
     await ElMessageBox.confirm(
-      `删除模板「${t.title}」？已用它生成的学习路径不受影响。`, '删除模板',
+      `删除模板「${t.title}」？已用它生成的学习计划不受影响。`, '删除模板',
       { type: 'warning' })
   } catch (e) { return }
   try {
     await request.delete(`/api/learning/plan-templates/${t.id}`)
     ElMessage.success('模板已删除')
-    loadTemplates()
+    loadCategories()
+    if (activeTab.value === 'frameworks') {
+      loadFrameworks()
+      loadSubjects(activeCategory.value)
+    } else {
+      loadTemplates()
+    }
   } catch (e) { /* 拦截器已提示 */ }
 }
 
@@ -548,7 +1030,12 @@ const itemForm = reactive(emptyItemForm())
 const picker = reactive({ majorId: null, courseId: null, chapterId: null, kpId: null, courses: [], chapters: [], kps: [] })
 
 const openItemDlg = () => {
+  const isFramework = editor.form.is_framework
   Object.assign(itemForm, emptyItemForm())
+  itemForm.item_type = isFramework ? 'module' : 'course'
+  if (isFramework) {
+    itemForm.estimated_minutes = 600
+  }
   resetItemPickers()
   itemDlg.value = true
 }
@@ -625,6 +1112,12 @@ const addItem = () => {
     url: '', content: '', file_name: null, file_size: null,
     course_id: null, chapter_id: null, knowledge_point_id: null,
   }
+  if (t === 'module') {
+    if (!itemForm.title.trim()) { ElMessage.warning('请填写阶段名称'); return }
+    if (!itemForm.content.trim()) { ElMessage.warning('请填写阶段框架说明（目标与产出）'); return }
+    item.title = itemForm.title.trim()
+    item.content = itemForm.content.trim()
+  }
   if (t === 'course' || t === 'chapter' || t === 'knowledge_point') {
     if (!picker.courseId) { ElMessage.warning('请选择课程'); return }
     item.course_id = picker.courseId
@@ -659,12 +1152,12 @@ const addItem = () => {
 // ── 展示工具 ────────────────────────────────────────────
 const typeLabel = (t) => ({
   course: '课程', chapter: '章节', knowledge_point: '知识点',
-  link: '外链', text: '富文本', file: '附件',
+  link: '外链', text: '富文本', file: '附件', module: '阶段',
 }[t] || t)
 
 const typeTag = (t) => ({
   course: 'primary', chapter: 'success', knowledge_point: 'warning',
-  link: 'info', text: 'info', file: 'danger',
+  link: 'info', text: 'info', file: 'danger', module: 'success',
 }[t] || 'info')
 
 const diffLabel = (d) => ({ easy: '简单', medium: '中等', hard: '困难' }[d] || d || '中等')
@@ -677,6 +1170,12 @@ const formatMinutes = (m) => {
   return rest ? `${h} 小时 ${rest} 分钟` : `${h} 小时`
 }
 
+const fmtStageHours = (m) => {
+  const v = Number(m || 0)
+  if (!v) return '—'
+  return v < 60 ? `${v}分钟` : `${Math.round((v / 60) * 10) / 10}小时`
+}
+
 const loadMajors = async () => {
   try {
     const res = await request.get('/api/majors')
@@ -686,7 +1185,9 @@ const loadMajors = async () => {
 
 onMounted(() => {
   loadMajors()
-  loadCatalog()
+  loadCategories()
+  loadSubjects(activeCategory.value)
+  loadFrameworks()
 })
 </script>
 
@@ -716,6 +1217,273 @@ onMounted(() => {
   font-size: 14px;
   color: var(--text-muted);
   margin: 0;
+}
+
+/* ── 学习架构分类/学科 ─────────────────────────────── */
+.segment-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+
+.seg-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 14px;
+  border-radius: 999px;
+  border: 1px solid var(--border-color);
+  background: var(--bg-card);
+  color: var(--text-secondary, var(--text-muted));
+  font-size: 14px;
+  cursor: pointer;
+  transition: all 0.15s;
+}
+
+.seg-chip:hover {
+  border-color: var(--brand-primary, #06b6d4);
+}
+
+.seg-chip.active {
+  background: var(--brand-primary, #06b6d4);
+  border-color: var(--brand-primary, #06b6d4);
+  color: #fff;
+}
+
+.seg-count {
+  font-size: 12px;
+  opacity: 0.8;
+}
+
+.add-subject-btn {
+  margin-left: auto;
+}
+
+.subject-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 16px;
+  min-height: 32px;
+}
+
+.subject-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border-color);
+  background: var(--bg-card);
+  color: var(--text-primary);
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.subject-chip:hover {
+  border-color: var(--brand-primary, #06b6d4);
+}
+
+.subject-chip.active {
+  border-color: var(--brand-primary, #06b6d4);
+  color: var(--brand-primary, #06b6d4);
+  background: color-mix(in srgb, var(--brand-primary, #06b6d4) 10%, transparent);
+}
+
+.chip-count {
+  font-style: normal;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.chip-del {
+  margin-left: 2px;
+  font-size: 14px;
+  line-height: 1;
+  color: var(--text-muted);
+  border-radius: 50%;
+  padding: 0 3px;
+}
+
+.chip-del:hover {
+  color: #f56c6c;
+}
+
+.subject-empty {
+  font-size: 13px;
+  color: var(--text-muted);
+}
+
+.subject-pick {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+}
+
+/* ── 学习架构引导与筛选（v7.33）────────────────────── */
+.framework-guide {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  margin-bottom: 14px;
+  border-radius: 10px;
+  border: 1px dashed var(--border-color);
+  background: color-mix(in srgb, var(--brand-primary, #06b6d4) 6%, transparent);
+  font-size: 13px;
+  color: var(--text-secondary, var(--text-muted));
+}
+
+.fg-step {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-primary);
+}
+
+.fg-step b {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: var(--brand-primary, #06b6d4);
+  color: #fff;
+  font-size: 11px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.fg-arrow {
+  color: var(--text-muted);
+}
+
+.fg-tip {
+  margin-left: auto;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.fw-filter {
+  margin-bottom: 14px;
+}
+
+.form-inline-tip {
+  margin-left: 10px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+/* ── 架构卡片阶段预览（v7.33）────────────────────────── */
+.tc-stages {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--brand-primary, #06b6d4) 4%, transparent);
+}
+
+.tc-stage {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-secondary, var(--text-muted));
+}
+
+.ts-no {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--brand-primary, #06b6d4) 18%, transparent);
+  color: var(--brand-primary, #06b6d4);
+  font-size: 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.ts-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ts-min {
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.ts-more {
+  font-size: 11px;
+  color: var(--text-muted);
+  padding-left: 22px;
+}
+
+/* ── 生成计划排期预览（v7.33）────────────────────────── */
+.use-preview {
+  margin: 4px 0 10px;
+  border: 1px solid var(--border-color);
+  border-radius: 10px;
+  overflow: hidden;
+}
+
+.up-sum {
+  display: flex;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  font-size: 12px;
+  color: var(--text-primary);
+  background: color-mix(in srgb, var(--brand-primary, #06b6d4) 8%, transparent);
+}
+
+.up-stages {
+  max-height: 180px;
+  overflow-y: auto;
+  padding: 6px 12px;
+}
+
+.up-stage {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 0;
+  font-size: 12px;
+  color: var(--text-secondary, var(--text-muted));
+  border-bottom: 1px dashed var(--border-color);
+}
+
+.up-stage:last-child {
+  border-bottom: none;
+}
+
+.ups-week {
+  flex-shrink: 0;
+  color: var(--brand-primary, #06b6d4);
+  font-weight: 600;
+}
+
+.ups-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ups-date {
+  flex-shrink: 0;
+  color: var(--text-muted);
+  font-size: 11px;
 }
 
 .stat-row {
@@ -873,6 +1641,7 @@ onMounted(() => {
   gap: 14px;
   font-size: 12px;
   color: var(--text-muted);
+  flex-wrap: wrap;
 }
 
 .tc-footer {
@@ -1036,5 +1805,11 @@ onMounted(() => {
   font-size: 12px;
   color: var(--text-muted);
   line-height: 1.6;
+}
+
+@media (max-width: 640px) {
+  .form-grid {
+    grid-template-columns: 1fr;
+  }
 }
 </style>

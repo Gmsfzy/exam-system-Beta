@@ -37,7 +37,10 @@
     <div class="chart-card">
       <h3>每日练习量</h3>
       <div class="daily-bars">
-        <div v-for="(data, day) in dailyArray" :key="day" class="day-col">
+        <!-- v7.28 修复：dailyArray 是 Object.entries 的 [日期, 数据] 数组，旧写法
+             v-for="(data, day)" 里 day 拿到的是数字下标，紧接着的 day.slice(5) 必抛
+             TypeError → 整块渲染中断，表现为“内容闪一下变空白”。改为解构取日期。 -->
+        <div v-for="[day, data] in dailyArray" :key="day" class="day-col">
           <div class="bar-wrap">
             <div class="bar" :style="{ height: barHeight(data.total) + '%' }">
               <span class="bar-val">{{ data.total || '' }}</span>
@@ -52,7 +55,7 @@
     <div class="chart-card">
       <h3>每日正确率</h3>
       <div class="rate-line">
-        <div v-for="(data, day) in dailyArray" :key="'r-' + day" class="rate-col">
+        <div v-for="[day, data] in dailyArray" :key="'r-' + day" class="rate-col">
           <div class="rate-dot" :style="{ bottom: rateY(data.ratio) + '%' }">
             <span>{{ data.total ? (data.ratio * 100).toFixed(0) + '%' : '' }}</span>
           </div>

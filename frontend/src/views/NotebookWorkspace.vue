@@ -97,6 +97,8 @@
           <el-button size="small" :icon="DocumentAdd" @click="addCell('markdown')">Markdown 单元</el-button>
           <el-button size="small" type="success" :icon="VideoPlay" :loading="runningAll" @click="runAll">运行全部</el-button>
           <el-button v-if="!isOneshot" size="small" :icon="RefreshLeft" @click="resetKernel">重置 kernel</el-button>
+          <!-- v7.30：代码片段管理（内置清单只读 + 自定义存本机） -->
+          <el-button size="small" :icon="Scissor" @click="snippetVisible = true">片段</el-button>
           <el-button size="small" type="primary" :icon="Checked" :loading="saving" @click="saveAll()">保存</el-button>
         </template>
         <el-tag v-else type="info">只读浏览</el-tag>
@@ -104,10 +106,13 @@
 
       <NotebookCell v-for="(c, i) in cells" :key="c.id" :cell="c" :index="i" :total="cells.length"
                     :running="runningId === c.id" :answer-mode="answerMode" @run="runCell" @delete="deleteCell"
-                    @use-answer="(src) => emit('use-answer', src)" @interrupt="stopCell"
+                    @use-answer="(src) => emit('use-answer', src)" @interrupt="stopCell" @save="saveAll()"
                     @move-up="moveCell($event, -1)" @move-down="moveCell($event, 1)" />
       <el-empty v-if="!cells.length" description="还没有单元，点上方按钮添加" />
     </template>
+
+    <!-- v7.30 代码片段管理 -->
+    <SnippetManager v-model="snippetVisible" />
 
     <!-- 发布到社区：帖子 / 微博动态二选一，发布即公开；已发过的通道置灰 -->
     <el-dialog v-model="shareVisible" title="发布到社区" width="440px"
@@ -151,9 +156,10 @@
 import { ref, reactive, computed, onMounted, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { Plus, Delete, Back, VideoPlay, RefreshLeft, Checked, DocumentAdd, CopyDocument, Upload, Download } from '@element-plus/icons-vue'
+import { Plus, Delete, Back, VideoPlay, RefreshLeft, Checked, DocumentAdd, CopyDocument, Upload, Download, Scissor } from '@element-plus/icons-vue'
 import request from '../utils/request'
 import NotebookCell from '../components/NotebookCell.vue'
+import SnippetManager from '../components/SnippetManager.vue'
 import { useAuthStore } from '../stores/auth'
 
 const props = defineProps({
@@ -212,6 +218,8 @@ const runningId = ref(0)
 const runningAll = ref(false)
 const saving = ref(false)
 const readonly = ref(false)
+// v7.30 片段管理弹窗
+const snippetVisible = ref(false)
 
 const fmtTime = (iso) => { try { return new Date(iso).toLocaleString() } catch (e) { return iso } }
 

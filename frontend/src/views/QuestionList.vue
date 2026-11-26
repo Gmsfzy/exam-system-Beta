@@ -692,9 +692,11 @@ const runOjTrial = async () => {
   }
 }
 
-const parseOptions = (opts) => {
-  try { return JSON.parse(opts) } catch { return [] }
-}
+// v7.28 修复：q.options 经后端 JSONType 已反序列化为数组，旧写法 JSON.parse(数组)
+// 必抛并被吐成 []，导致：列表/详情看不到选项，且编辑弹窗回填成 4 个空选项 ——
+// 教师一点保存就会把原选项清空。改用保真解析（不剥字母前缀，回填与落库一致）。
+import { toOptionTexts } from '../utils/options'
+const parseOptions = (opts) => toOptionTexts(opts)
 
 const addOption = () => {
   if (optionList.value.length < 8) {
