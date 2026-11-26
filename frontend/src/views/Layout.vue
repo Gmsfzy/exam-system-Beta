@@ -565,25 +565,24 @@ const iconMap = {
   Money, EditPen, Tickets, Reading, Connection, Notebook, Memo, Warning, ChatDotRound, ChatLineSquare, Message, Compass
 }
 
-// 自主学习侧边栏：原本 18 个页面平铺太长，压缩为 6 个分组 + 2 个独立入口。
+// 自主学习侧边栏：原本 18 个页面平铺太长，压缩为 7 个分组 + 1 个独立入口。
 // 分组在展开态以手风琴呈现（同时只开一组），父项点击只负责展开/收起，跳转一律由子项触发；
 // 侧边栏收起时用浮层列出子项。
 // 新增页面请归到对应分组的 children，不要再平铺回顶层。
+// v7.40 瘦身：学习首页已并入今日学习（模块导航在页面底部），学习规划向导改从学习计划页进入。
 const learningGroups = [
   {
     key: 'plan', label: '学习规划', icon: iconMap.Compass,
     children: [
       { path: '/learning/repository', label: '学习规划仓' },
       { path: '/learning/paths', label: '专业路径' },
-      { path: '/learning/dashboard', label: '学习规划' },
       { path: '/learning/plan', label: '学习计划' },
     ]
   },
   {
-    key: 'overview', label: '学习总览', icon: iconMap.Reading,
+    key: 'overview', label: '学习动态', icon: iconMap.Reading,
     children: [
       { path: '/learning/today', label: '今日学习' },
-      { path: '/learning', label: '学习首页' },
       { path: '/learning/report', label: '学习报告' },
     ]
   },

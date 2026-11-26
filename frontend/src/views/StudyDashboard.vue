@@ -11,6 +11,11 @@
       </el-radio-group>
     </div>
 
+    <div class="mode-guide">
+      <el-icon><Connection /></el-icon>
+      <span>只给已有课程拆任务，去 <a @click="router.push('/learning/plan')">学习计划</a> 用「AI 拆任务」更直接；这里适合从零生成完整主题闭环。</span>
+    </div>
+
     <div v-if="mode === 'free'" class="free-banner">
       <el-icon><MagicStick /></el-icon>
       <div>想学什么都可以，AI 会为你<b>从零生成知识体系</b>，确认后一键同步到 <b>专业路径 + 知识图谱 + 学习计划</b>，任务自动绑定知识点、打通掌握度与错题本，形成完整的自学闭环。</div>
@@ -191,17 +196,20 @@
 </template>
 
 <script setup>
-import { ref, reactive, computed, onMounted } from 'vue'
-import { useRouter } from 'vue-router'
+import { ref, reactive, computed, onMounted, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import request from '../utils/request'
 import { EditPen, Connection, MagicStick, Delete, Plus, Check, Loading } from '@element-plus/icons-vue'
 
 const router = useRouter()
+const route = useRoute()
 const go = (p) => router.push(p)
 
 // ── 表单与挂载选择 ──
-const mode = ref('free')   // 'free' 自由主题闭环 | 'mounted' 基于已有课程
+// v7.41：菜单已移除本页，统一从学习计划/专业路径带 ?mode=free 进入。
+const mode = ref(route.query.mode === 'mounted' ? 'mounted' : 'free')
+watch(() => route.query.mode, (v) => { mode.value = v === 'mounted' ? 'mounted' : 'free' })
 const form = reactive({ title: '', description: '', range: [] })
 const courses = ref([])
 const chapters = ref([])
@@ -552,4 +560,7 @@ onMounted(loadCourses)
 .mode-switch { flex-shrink: 0; }
 .free-banner { display: flex; align-items: flex-start; gap: 10px; padding: 14px 16px; margin-bottom: 18px; border-radius: 12px; background: linear-gradient(135deg, rgba(99,102,241,0.10), rgba(168,85,247,0.10)); border: 1px solid rgba(99,102,241,0.22); font-size: 13px; line-height: 1.7; color: var(--text-primary); }
 .free-banner .el-icon { color: #6366f1; margin-top: 2px; flex-shrink: 0; font-size: 18px; }
+.mode-guide { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; padding: 8px 12px; border-radius: 10px; background: var(--bg-hover, rgba(148, 163, 184, 0.08)); font-size: 12px; line-height: 1.6; color: var(--text-muted); }
+.mode-guide .el-icon { color: #6366f1; flex-shrink: 0; }
+.mode-guide a { color: #6366f1; cursor: pointer; font-weight: 500; }
 </style>

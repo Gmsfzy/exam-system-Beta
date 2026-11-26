@@ -263,6 +263,9 @@
       <p class="weak-tip">根据你各知识点的掌握度，从题库中挑选尚未练过、最能补弱的题（推荐已有题，非生成）。</p>
     </div>
 
+    <!-- v7.40 学习首页并入：模块导航固定放在每日闭环之后，侧边栏不再单列学习首页 -->
+    <LearningModuleNav />
+
     <!-- AI 学习建议弹窗 -->
     <el-dialog v-model="suggestVisible" title="AI 学习建议" width="520px">
       <p v-if="suggest.source === 'ai'" class="suggest-tip">以下建议由 AI 根据你当前学习状态生成，勾选后加入今日任务：</p>
@@ -288,6 +291,7 @@ import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import request from '../utils/request'
 import RichContent from '../components/RichContent.vue'
+import LearningModuleNav from '../components/LearningModuleNav.vue'
 
 const router = useRouter()
 

@@ -10,6 +10,9 @@
           <el-radio-button value="card">卡片</el-radio-button>
           <el-radio-button value="gantt">甘特</el-radio-button>
         </el-radio-group>
+        <el-button text @click="$router.push('/learning/repository')">学习规划仓</el-button>
+        <el-button text @click="$router.push('/learning/paths')">专业路径</el-button>
+        <el-button text type="primary" @click="$router.push('/learning/dashboard?mode=free')">AI 主题规划</el-button>
         <el-button @click="openFromPath">
           <el-icon style="margin-right: 4px"><Download /></el-icon>从学习路径导入
         </el-button>
@@ -35,6 +38,8 @@
 
     <el-empty v-if="plans.length === 0 && !loading" description="还没有学习计划：新建一个目标，试试用 AI 一键拆解任务">
       <el-button type="primary" @click="showDialog()">+ 新建计划</el-button>
+      <el-button @click="$router.push('/learning/repository')">从规划仓选架构</el-button>
+      <el-button @click="$router.push('/learning/dashboard?mode=free')">AI 主题规划</el-button>
     </el-empty>
 
     <!-- ══ 甘特视图 ══ -->

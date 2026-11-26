@@ -1092,3 +1092,124 @@ def ai_draft_template_items(session, *, subject, title='', description='',
     except Exception as e:
         logger.warning(f'ai_draft_template_items degraded: {e}')
         return {'items': _rule_template_items(is_framework, count)}, 'rule'
+
+
+def _rule_refine_item(item, instruction):
+    """AI 不可用时按指令关键词做保守调整，不凭空编造内容。"""
+    out = dict(item)
+    ins = instruction or ''
+    minutes = int(out.get('estimated_minutes') or 60)
+    if any(k in ins for k in ('压缩', '缩短', '时间紧', '精简时长')):
+        out['estimated_minutes'] = max(30, round(minutes * 0.6 / 5) * 5)
+    elif any(k in ins for k in ('加长', '深入', '多花时间')):
+        out['estimated_minutes'] = min(6000, max(30, round(minutes * 1.4 / 5) * 5))
+    content = out.get('content') or ''
+    if any(k in ins for k in ('精简', '简洁', '短一点')):
+        content = content.strip()[:120]
+    if any(k in ins for k in ('检查点', '验收', '检验')):
+        if '检查点：' not in content:
+            content = (content + '\n检查点：能独立复述要点并完成一次自测。').strip()
+    out['content'] = content
+    return out
+
+
+def ai_refine_item(session, *, subject, item, instruction):
+    """AI 改写单个模板条目/阶段。返回 ({'item': {...}}, source)。"""
+    instruction = (instruction or '').strip()[:300]
+    subject = (subject or '').strip()[:80] or '未命名主题'
+    base = _normalize_stage_list([item])
+    if not base:
+        raise ValueError('没有可调整的条目')
+    if not instruction:
+        raise ValueError('请填写希望 AI 怎么调整')
+    system = (
+        '你是学习内容编辑。只改这一条学习条目，保持它的学习目标不变，'
+        '不新增课程/网址/文件，不写具体题目正文。输出简体中文 JSON 对象，禁止多余文字。'
+    )
+    prompt = (
+        f'学习主题：{subject}\n当前条目：{base[0]["title"]}\n'
+        f'说明：{base[0]["content"]}\n预计时长：{base[0]["estimated_minutes"]} 分钟\n'
+        f'调整要求：{instruction}\n\n'
+        '只输出：{"title":"...","content":"目标：...\\n产出：...",'
+        '"estimated_minutes":600,"required":true}'
+    )
+    try:
+        raw = ai_client.generate_json(system, prompt, temp=0.5, max_tok=900)
+        data = json.loads(raw)
+        revised = _normalize_stage_list([data])
+        if not revised:
+            raise ValueError('AI 返回的条目为空')
+        return {'item': revised[0]}, 'ai'
+    except Exception as e:
+        logger.warning(f'ai_refine_item degraded: {e}')
+        return {'item': _rule_refine_item(base[0], instruction)}, 'rule'
+
+
+def _rule_revise_items(items, instruction):
+    ins = instruction or ''
+    out = [dict(it) for it in items]
+    if any(k in ins for k in ('压缩', '缩短', '时间紧')):
+        for it in out:
+            it['estimated_minutes'] = max(30, round(int(it.get('estimated_minutes') or 60) * 0.6 / 5) * 5)
+    if any(k in ins for k in ('检查点', '验收', '检验')):
+        for it in out:
+            content = it.get('content') or ''
+            if '检查点：' not in content:
+                it['content'] = (content + '\n检查点：能独立复述要点并完成一次自测。').strip()
+    titles = [it['title'] for it in out]
+    if any(k in ins for k in ('复盘', '总结')) and not any(
+            ('复盘' in t or '总结' in t or '查漏' in t) for t in titles):
+        out.append({
+            'title': f'第{len(out) + 1}阶段 · 查漏复盘',
+            'content': '目标：回炉高频错题与易忘点。\n产出：个人易错点清单。',
+            'estimated_minutes': 300, 'required': False,
+        })
+    if any(k in ins for k in ('练习', '真题')) and not any(
+            ('练习' in t or '真题' in t or '训练' in t) for t in titles):
+        practice = {
+            'title': f'第{len(out)}阶段 · 专项练习',
+            'content': '目标：针对薄弱模块做专项练习。\n产出：错题清单与解题模板。',
+            'estimated_minutes': 600, 'required': True,
+        }
+        out.insert(max(0, len(out) - 1), practice)
+        for i, it in enumerate(out, start=1):
+            it['title'] = f'第{i}阶段 · {it["title"].split("·")[-1].strip()}'
+    return out[:10]
+
+
+def ai_revise_items(session, *, subject, items, instruction):
+    """按一句话要求整体调整模板条目。返回 ({'items': [...]}, source)。"""
+    instruction = (instruction or '').strip()[:300]
+    subject = (subject or '').strip()[:80] or '未命名主题'
+    base = _normalize_stage_list(items)
+    if len(base) < 1:
+        raise ValueError('没有可调整的条目')
+    if not instruction:
+        raise ValueError('请填写希望 AI 怎么调整')
+    lines = [f'{i}. {s["title"]}（{s["estimated_minutes"]} 分钟，'
+             f'{"必修" if s["required"] else "选修"}）{s["content"]}'
+             for i, s in enumerate(base, start=1)]
+    system = (
+        '你是学习规划编辑。按用户要求整体调整条目顺序、粒度与时长，'
+        '保持学习目标不变；不新增课程/网址/文件，不写具体题目正文。'
+        '输出简体中文 JSON 对象，禁止多余文字。'
+    )
+    prompt = (
+        f'学习主题：{subject}\n当前条目：\n' + '\n'.join(lines)[:2200]
+        + f'\n\n调整要求：{instruction}\n'
+        '输出 3~10 条，保持递进顺序，至少 1 个必修：'
+        '{"items":[{"title":"...","content":"目标：...\\n产出：...",'
+        '"estimated_minutes":600,"required":true}]}'
+    )
+    try:
+        raw = ai_client.generate_json(system, prompt, temp=0.5, max_tok=2000)
+        data = json.loads(raw)
+        revised = _normalize_stage_list(data.get('items'))
+        if len(revised) < 2:
+            raise ValueError('AI 返回的条目数量不足')
+        if not any(s['required'] for s in revised):
+            revised[0]['required'] = True
+        return {'items': revised}, 'ai'
+    except Exception as e:
+        logger.warning(f'ai_revise_items degraded: {e}')
+        return {'items': _rule_revise_items(base, instruction)}, 'rule'

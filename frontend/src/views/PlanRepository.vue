@@ -6,6 +6,8 @@
         <p class="page-subtitle">不会规划也能开始：按学段选一套学习架构，导入即生成你的学习计划</p>
       </div>
       <div class="header-actions">
+        <el-button text @click="$router.push('/learning/plan')">我的学习计划</el-button>
+        <el-button text @click="$router.push('/learning/paths')">专业路径</el-button>
         <el-button type="primary" @click="openCreate()">
           <el-icon style="margin-right: 4px"><Plus /></el-icon>新建模板
         </el-button>
@@ -450,6 +452,7 @@
           <span class="ei-min">{{ it.estimated_minutes || 60 }} 分钟</span>
           <el-switch v-model="it.required" size="small" active-text="必修" inline-prompt />
           <div class="ei-ops">
+            <el-button size="small" text type="primary" @click="openRefine(i)">AI</el-button>
             <el-button size="small" text :disabled="i === 0" @click="moveItem(i, -1)">上移</el-button>
             <el-button size="small" text :disabled="i === editor.items.length - 1" @click="moveItem(i, 1)">下移</el-button>
             <el-button size="small" text @click="duplicateItem(i)">复制</el-button>
@@ -460,6 +463,7 @@
 
       <template #footer>
         <el-button @click="editor.visible = false">取消</el-button>
+        <el-button v-if="editor.items.length" :loading="revising" @click="openRevise()">AI 调整</el-button>
         <el-button v-if="editor.form.is_framework && editor.items.length" :loading="reviewing"
                    @click="aiReview">AI 体检</el-button>
         <el-button type="primary" :loading="editor.saving" @click="saveTemplate">保存模板</el-button>
@@ -493,6 +497,66 @@
         <el-button @click="aiItemsDlg = false">取消</el-button>
         <el-button type="primary" :loading="aiItemsLoading" @click="generateAiItems">
           生成并写入
+        </el-button>
+      </template>
+    </el-dialog>
+
+    <!-- ── AI 调整单条 ─────────────────────────────────────── -->
+    <el-dialog v-model="refineDlg" title="AI 调整这一条" width="540px" append-to-body>
+      <el-alert type="info" :closable="false" show-icon class="ai-alert"
+                title="只改这一条、保留学习目标；不新增课程、网址或文件。" />
+      <div class="rf-chips">
+        <span v-for="c in REFINE_CHIPS" :key="c" class="hour-chip"
+              @click="refineForm.instruction = c">{{ c }}</span>
+      </div>
+      <el-form label-width="80px" class="ai-form">
+        <el-form-item label="调整要求">
+          <el-input v-model="refineForm.instruction" type="textarea" :rows="2" maxlength="300"
+                    placeholder="如：更具体一些；压缩到两周内；补上验收检查点" />
+        </el-form-item>
+        <el-form-item label="标题">
+          <el-input v-model="refineForm.title" maxlength="200" />
+        </el-form-item>
+        <el-form-item label="说明">
+          <el-input v-model="refineForm.content" type="textarea" :rows="4" maxlength="1000" />
+        </el-form-item>
+        <el-form-item label="预计时长">
+          <el-input-number v-model="refineForm.minutes" :min="15" :max="6000" :step="30" />
+          <span class="form-inline-tip">分钟</span>
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="refineDlg = false">取消</el-button>
+        <el-button :loading="refining" @click="generateRefine">生成建议</el-button>
+        <el-button type="primary" @click="applyRefine">应用到条目</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- ── AI 整体调整 ─────────────────────────────────────── -->
+    <el-dialog v-model="reviseDlg" title="AI 调整整份模板" width="600px" append-to-body>
+      <el-alert type="info" :closable="false" show-icon class="ai-alert"
+                title="按一句话要求整体调整顺序、粒度与时长；结果先预览，应用后才写入编辑器。" />
+      <div class="rf-chips">
+        <span v-for="c in REVISE_CHIPS" :key="c" class="hour-chip"
+              @click="reviseForm.instruction = c">{{ c }}</span>
+      </div>
+      <el-input v-model="reviseForm.instruction" type="textarea" :rows="3" maxlength="300"
+                placeholder="如：压缩到一半时间；每阶段补检查点；把练习阶段提前" />
+      <div v-if="revisePreview.length" class="rv-preview">
+        <div class="rpp-head">
+          调整后 {{ revisePreview.length }} 条 · 合计 {{ previewMinutes }} 分钟
+        </div>
+        <div v-for="(it, i) in revisePreview" :key="i" class="rpp-row">
+          <span class="rpp-no">{{ i + 1 }}</span>
+          <span class="rpp-title">{{ it.title }}</span>
+          <span class="rpp-min">{{ it.estimated_minutes }} 分钟</span>
+        </div>
+      </div>
+      <template #footer>
+        <el-button @click="reviseDlg = false">取消</el-button>
+        <el-button :loading="revising" @click="generateRevise">生成调整方案</el-button>
+        <el-button type="primary" :disabled="!revisePreview.length" @click="applyRevise">
+          应用到编辑器
         </el-button>
       </template>
     </el-dialog>
@@ -592,6 +656,7 @@
         <p v-else-if="!reviewing" class="rv-empty">暂无检查结果</p>
       </div>
       <template #footer>
+        <el-button v-if="review" @click="applyReviewSuggestions">按建议优化架构</el-button>
         <el-button @click="reviewDlg = false">关闭</el-button>
       </template>
     </el-dialog>
@@ -1105,6 +1170,18 @@ const aiForm = reactive({
 const aiItemsDlg = ref(false)
 const aiItemsLoading = ref(false)
 const aiItemForm = reactive({ goal: '', count: 6, weeklyHours: 10, replace: false })
+const refineDlg = ref(false)
+const refining = ref(false)
+const refineIdx = ref(-1)
+const refineForm = reactive({ instruction: '', title: '', content: '', minutes: 60 })
+const REFINE_CHIPS = ['更具体', '更精简', '补上检查点', '压缩到两周内', '降低难度']
+const reviseDlg = ref(false)
+const revising = ref(false)
+const revisePreview = ref([])
+const reviseForm = reactive({ instruction: '' })
+const REVISE_CHIPS = ['压缩到一半时间', '每阶段补检查点', '补一个复盘阶段', '把练习阶段提前', '拆细基础阶段']
+const previewMinutes = computed(() => revisePreview.value.reduce(
+  (s, it) => s + (Number(it.estimated_minutes) || 0), 0))
 const reviewDlg = ref(false)
 const reviewing = ref(false)
 const review = ref(null)
@@ -1250,6 +1327,108 @@ const generateAiItems = async () => {
     ElMessage.success(res.data.message || '已生成条目，确认后保存模板')
   } catch (e) { /* 拦截器已提示 */ }
   aiItemsLoading.value = false
+}
+
+const openRefine = (idx) => {
+  const it = editor.items[idx]
+  if (!it) return
+  refineIdx.value = idx
+  refineForm.instruction = ''
+  refineForm.title = it.title || ''
+  refineForm.content = it.content || ''
+  refineForm.minutes = Number(it.estimated_minutes) || 60
+  refineDlg.value = true
+}
+
+const generateRefine = async () => {
+  if (!refineForm.instruction.trim()) { ElMessage.warning('先写一句调整要求'); return }
+  refining.value = true
+  try {
+    const res = await request.post('/api/learning/plan-templates/ai-refine', {
+      subject: editor.form.title || '',
+      instruction: refineForm.instruction,
+      item: {
+        title: refineForm.title,
+        content: refineForm.content,
+        estimated_minutes: refineForm.minutes,
+        required: true,
+      },
+    })
+    const it = res.data.item || {}
+    if (it.title) refineForm.title = it.title
+    if (it.content !== undefined) refineForm.content = it.content
+    if (it.estimated_minutes) refineForm.minutes = it.estimated_minutes
+    if (res.data.source === 'rule') ElMessage.info('AI 暂不可用，已按关键词做保守调整')
+  } catch (e) { /* 拦截器已提示 */ }
+  refining.value = false
+}
+
+const applyRefine = () => {
+  const it = editor.items[refineIdx.value]
+  if (!it) return
+  it.title = refineForm.title
+  it.content = refineForm.content
+  it.estimated_minutes = refineForm.minutes
+  refineDlg.value = false
+  ElMessage.success('已应用到这个条目')
+}
+
+const openRevise = (preset = '') => {
+  reviseForm.instruction = preset
+  revisePreview.value = []
+  reviseDlg.value = true
+}
+
+const generateRevise = async () => {
+  if (!reviseForm.instruction.trim()) { ElMessage.warning('先写一句调整要求'); return }
+  if (!editor.items.length) { ElMessage.warning('还没有条目可调整'); return }
+  revising.value = true
+  try {
+    const res = await request.post('/api/learning/plan-templates/ai-revise', {
+      subject: editor.form.title || '',
+      instruction: reviseForm.instruction,
+      items: editor.items.map(it => ({
+        title: it.title || it.url || it.file_name || '未命名条目',
+        content: it.content || '',
+        estimated_minutes: it.estimated_minutes || 60,
+        required: it.required !== false,
+      })),
+    })
+    revisePreview.value = res.data.items || []
+    if (res.data.source === 'rule') ElMessage.info('AI 暂不可用，已按关键词做保守调整')
+  } catch (e) { /* 拦截器已提示 */ }
+  revising.value = false
+}
+
+const applyRevise = async () => {
+  if (!revisePreview.value.length) return
+  try {
+    await ElMessageBox.confirm(
+      '将用 AI 清单替换当前全部条目，原有课程/章节/附件绑定会丢失，是否继续？',
+      '应用调整方案', { type: 'warning' })
+  } catch (e) { return }
+  editor.items = revisePreview.value.map(it => ({
+    item_type: 'module',
+    title: it.title || '',
+    course_id: null, chapter_id: null, knowledge_point_id: null,
+    url: '', content: it.content || '',
+    file_name: null, file_size: null,
+    required: it.required !== false,
+    estimated_minutes: it.estimated_minutes || 60,
+  }))
+  reviseDlg.value = false
+  ElMessage.success('已应用到编辑器，保存后生效')
+}
+
+const applyReviewSuggestions = () => {
+  const lines = []
+  ;(review.value?.suggestions || []).forEach((s) => {
+    if (s.level !== 'ok') lines.push(`- ${s.text}`)
+  })
+  ;(review.value?.risks || []).forEach((r) => lines.push(`- 风险：${r}`))
+  if (!lines.length) { ElMessage.info('这条架构没有需要调整的建议'); return }
+  reviewDlg.value = false
+  openRevise(['请根据以下体检结果优化架构：', ...lines].join('\n'))
 }
 
 const onEditorCategoryChange = (category) => {
@@ -2291,6 +2470,58 @@ onMounted(() => {
   font-size: 12px;
   color: var(--text-muted);
   margin-bottom: 12px;
+}
+
+/* v7.39 单条改写 / 整体调整 */
+.rf-chips {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin: 10px 0;
+}
+
+.rv-preview {
+  margin-top: 12px;
+  border: 1px solid var(--border-color);
+  border-radius: 8px;
+  padding: 8px 10px;
+  max-height: 240px;
+  overflow-y: auto;
+}
+
+.rpp-head {
+  font-size: 12px;
+  color: var(--text-muted);
+  margin-bottom: 6px;
+}
+
+.rpp-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  padding: 4px 0;
+  border-top: 1px dashed var(--border-color);
+}
+
+.rpp-no {
+  width: 18px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.rpp-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-primary);
+}
+
+.rpp-min {
+  color: var(--text-muted);
+  flex-shrink: 0;
 }
 
 .rv-head {

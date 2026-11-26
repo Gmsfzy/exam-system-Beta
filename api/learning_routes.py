@@ -3333,6 +3333,94 @@ def api_plan_template_ai_items():
     })
 
 
+@api_learning_bp.route('/learning/plan-templates/ai-refine', methods=['POST'])
+@limiter.limit(RateLimitConfig.AI_GENERATE)
+def api_plan_template_ai_refine():
+    """AI 改写单个条目：只回结果，由前端预览后决定是否替换该条。"""
+    user, err = _require_login()
+    if err:
+        return err
+    data = request.get_json(silent=True) or {}
+    subject = str(data.get('subject') or '').strip()[:80]
+    item = data.get('item')
+    instruction = str(data.get('instruction') or '').strip()[:300]
+    if not isinstance(item, dict) or not (item.get('title') or item.get('content')):
+        return jsonify({'message': '没有可调整的条目'}), 400
+    if not instruction:
+        return jsonify({'message': '请填写希望 AI 怎么调整'}), 400
+
+    allowed, _quota = check_ai_quota(user)
+    if not allowed:
+        return jsonify({'message': '今日 AI 额度已用完，请明天再来或咨询教师调整配额'}), 429
+
+    t0 = time.perf_counter()
+    try:
+        from ai_service.services import ai_refine_item
+        payload, source = ai_refine_item(
+            db.session, subject=subject, item=item, instruction=instruction)
+    except ValueError as e:
+        return jsonify({'message': str(e)}), 400
+    except Exception:
+        logger.exception('AI 改写模板条目失败')
+        log_ai_usage(user.id, 'plan_refine', 'fail', (time.perf_counter() - t0) * 1000)
+        db.session.commit()
+        return jsonify({'message': 'AI 服务暂不可用，请稍后重试'}), 500
+
+    if source == 'ai':
+        charge_ai_quota(user)
+        log_ai_usage(user.id, 'plan_refine', 'success', (time.perf_counter() - t0) * 1000)
+    else:
+        log_ai_usage(user.id, 'plan_refine', 'degraded', (time.perf_counter() - t0) * 1000)
+    db.session.commit()
+    return jsonify({'item': payload.get('item'), 'source': source})
+
+
+@api_learning_bp.route('/learning/plan-templates/ai-revise', methods=['POST'])
+@limiter.limit(RateLimitConfig.AI_GENERATE)
+def api_plan_template_ai_revise():
+    """按一句话要求整体调整模板条目：返回新清单，前端预览后再覆盖编辑器。"""
+    user, err = _require_login()
+    if err:
+        return err
+    data = request.get_json(silent=True) or {}
+    subject = str(data.get('subject') or '').strip()[:80]
+    items = data.get('items')
+    instruction = str(data.get('instruction') or '').strip()[:300]
+    if not isinstance(items, list) or not items:
+        return jsonify({'message': '没有可调整的条目'}), 400
+    if not instruction:
+        return jsonify({'message': '请填写希望 AI 怎么调整'}), 400
+
+    allowed, _quota = check_ai_quota(user)
+    if not allowed:
+        return jsonify({'message': '今日 AI 额度已用完，请明天再来或咨询教师调整配额'}), 429
+
+    t0 = time.perf_counter()
+    try:
+        from ai_service.services import ai_revise_items
+        payload, source = ai_revise_items(
+            db.session, subject=subject, items=items, instruction=instruction)
+    except ValueError as e:
+        return jsonify({'message': str(e)}), 400
+    except Exception:
+        logger.exception('AI 调整模板条目失败')
+        log_ai_usage(user.id, 'plan_revise', 'fail', (time.perf_counter() - t0) * 1000)
+        db.session.commit()
+        return jsonify({'message': 'AI 服务暂不可用，请稍后重试'}), 500
+
+    if source == 'ai':
+        charge_ai_quota(user)
+        log_ai_usage(user.id, 'plan_revise', 'success', (time.perf_counter() - t0) * 1000)
+    else:
+        log_ai_usage(user.id, 'plan_revise', 'degraded', (time.perf_counter() - t0) * 1000)
+    db.session.commit()
+    return jsonify({
+        'items': payload.get('items') or [], 'source': source,
+        'message': 'AI 已给出调整后的清单，确认后应用到编辑器'
+        if source == 'ai' else 'AI 暂不可用，已按关键词做保守调整',
+    })
+
+
 @api_learning_bp.route('/learning/plan-templates/ai-review', methods=['POST'])
 @limiter.limit(RateLimitConfig.AI_GENERATE)
 def api_plan_template_ai_review():
@@ -7418,6 +7506,7 @@ def _material_to_dict(m, with_content=False, current_user_id=None):
          'difficulty': m.difficulty, 'folder_id': m.folder_id, 'source': m.source,
          'is_public': bool(m.is_public), 'views': m.views,
          'status': m.status, 'knowledge_point_id': m.knowledge_point_id,
+         'knowledge_point_name': m.knowledge_point.name if m.knowledge_point else None,
          'plan_id': m.plan_id, 'task_id': m.task_id,
          'author': m.user.username if m.user else None, 'owner_id': m.user_id,
          'fav_count': len(m.favorites),

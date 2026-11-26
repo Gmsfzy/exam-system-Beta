@@ -144,6 +144,58 @@ def test_ai_items_validates_inputs(ai_ctx):
     assert r2.status_code == 400
 
 
+def test_ai_refine_returns_one_item(ai_ctx, monkeypatch):
+    c = ai_ctx['c']
+    tok = _register(c, 'plan_ai_refine')
+    import ai_service.services as svc
+    monkeypatch.setattr(svc, 'ai_refine_item', lambda *a, **kw: ({
+        'item': {'title': '基础梳理（细化）', 'content': '目标：按章节过一遍。\n产出：框架笔记。',
+                 'estimated_minutes': 900, 'required': True},
+    }, 'ai'))
+    r = c.post('/api/learning/plan-templates/ai-refine', json={
+        'subject': '数据库', 'instruction': '更具体一些',
+        'item': {'title': '基础梳理', 'content': '目标：通读', 'estimated_minutes': 600},
+    }, headers=_auth(tok))
+    assert r.status_code == 200, r.get_json()
+    body = r.get_json()
+    assert body['source'] == 'ai'
+    assert body['item']['title'] == '基础梳理（细化）'
+    assert body['item']['estimated_minutes'] == 900
+
+
+def test_ai_refine_validates(ai_ctx):
+    c = ai_ctx['c']
+    tok = _register(c, 'plan_ai_refine_bad')
+    r = c.post('/api/learning/plan-templates/ai-refine', json={
+        'item': {'title': '基础'}, 'instruction': ''}, headers=_auth(tok))
+    assert r.status_code == 400
+    r2 = c.post('/api/learning/plan-templates/ai-refine', json={
+        'instruction': '更具体'}, headers=_auth(tok))
+    assert r2.status_code == 400
+
+
+def test_ai_revise_returns_full_list(ai_ctx, monkeypatch):
+    c = ai_ctx['c']
+    tok = _register(c, 'plan_ai_revise')
+    import ai_service.services as svc
+    monkeypatch.setattr(svc, 'ai_revise_items', lambda *a, **kw: ({
+        'items': [
+            {'title': '第1阶段 · 基础', 'content': '目标：通读', 'estimated_minutes': 600, 'required': True},
+            {'title': '第2阶段 · 练习', 'content': '目标：刷题', 'estimated_minutes': 900, 'required': True},
+            {'title': '第3阶段 · 复盘', 'content': '目标：错题', 'estimated_minutes': 300, 'required': False},
+        ],
+    }, 'ai'))
+    r = c.post('/api/learning/plan-templates/ai-revise', json={
+        'subject': '数据库', 'instruction': '压缩到一半时间',
+        'items': [{'title': '基础', 'estimated_minutes': 600},
+                  {'title': '练习', 'estimated_minutes': 900}],
+    }, headers=_auth(tok))
+    assert r.status_code == 200, r.get_json()
+    body = r.get_json()
+    assert body['source'] == 'ai'
+    assert len(body['items']) == 3
+
+
 def test_ai_review_reads_template_items(ai_ctx, monkeypatch):
     c, db = ai_ctx['c'], ai_ctx['db']
     tok = _register(c, 'plan_ai_tpl')

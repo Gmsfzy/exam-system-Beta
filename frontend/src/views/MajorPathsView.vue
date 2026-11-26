@@ -14,8 +14,9 @@
           <el-option label="已发布" value="published" />
           <el-option label="已归档" value="archived" />
         </el-select>
-        <el-button type="primary" plain @click="openAiDlg">
-          <el-icon style="margin-right: 4px"><MagicStick /></el-icon>AI 生成路径
+        <el-button text @click="$router.push('/learning/repository')">从规划仓选模板</el-button>
+        <el-button type="primary" plain @click="$router.push('/learning/dashboard?mode=free')">
+          <el-icon style="margin-right: 4px"><MagicStick /></el-icon>AI 主题规划
         </el-button>
         <el-button type="primary" @click="openCreateDlg">
           <el-icon style="margin-right: 4px"><Plus /></el-icon>新建路径
@@ -119,85 +120,16 @@
       </template>
     </el-dialog>
 
-    <!-- AI 生成路径对话框（全民可用） -->
-    <el-dialog
-      v-model="aiDlg" title="AI 生成学习路径" width="560px"
-      :close-on-click-modal="false"
-      :close-on-press-escape="!aiGenerating"
-      :show-close="!aiGenerating"
-    >
-      <el-alert
-        type="info" :closable="false" show-icon style="margin-bottom: 16px"
-        title="AI 将按所选章节拆解知识点、生成依赖关系与推荐学习顺序，创建为草稿路径，可再手动调整后发布"
-      />
-      <el-form :model="aiForm" label-width="90px">
-        <el-form-item label="所属专业" required>
-          <el-select
-            v-model="aiForm.major_id" placeholder="选择专业" style="width: 100%"
-            :loading="aiLoadingChapters" @change="loadChapterTree"
-          >
-            <el-option v-for="m in majors" :key="m.id" :label="m.name" :value="m.id" />
-          </el-select>
-        </el-form-item>
-        <el-form-item label="选择章节" required>
-          <el-select
-            v-model="aiForm.chapter_ids" multiple placeholder="先选专业，再勾选章节" style="width: 100%"
-            :disabled="!aiForm.major_id" :loading="aiLoadingChapters"
-          >
-            <el-option-group v-for="g in chapterTree" :key="g.course_id" :label="g.course_name">
-              <el-option v-for="c in g.chapters" :key="c.id" :label="c.name" :value="c.id" />
-            </el-option-group>
-          </el-select>
-        </el-form-item>
-        <el-form-item label="路径标题" required>
-          <el-input v-model="aiForm.title" placeholder="如：数据结构核心路线" maxlength="100" />
-        </el-form-item>
-        <el-form-item label="学习目标">
-          <el-input
-            v-model="aiForm.learning_goal" type="textarea" :rows="2"
-            placeholder="学完后希望达到什么程度（可留空）"
-          />
-        </el-form-item>
-        <el-form-item label="计划周期">
-          <el-date-picker
-            v-model="aiForm.date_range" type="daterange" value-format="YYYY-MM-DD"
-            range-separator="至" start-placeholder="开始日期" end-placeholder="目标完成日期"
-            style="width: 100%"
-          />
-        </el-form-item>
-        <el-form-item label="简介">
-          <el-input v-model="aiForm.description" type="textarea" :rows="2" placeholder="这条路径包含哪些内容（可留空）" />
-        </el-form-item>
-      </el-form>
-      <!-- 生成中加载状态提示 -->
-      <div v-if="aiGenerating" class="ai-gen-loading">
-        <el-icon class="gen-spinner"><Loading /></el-icon>
-        <div class="gen-body">
-          <span class="gen-title">AI 正在生成路径骨架…</span>
-          <span class="gen-step" :key="aiGenStageIdx">{{ aiGenStage }}</span>
-        </div>
-        <div class="gen-dots">
-          <span></span><span></span><span></span>
-        </div>
-      </div>
-      <template #footer>
-        <el-button :disabled="aiGenerating" @click="aiDlg = false">取消</el-button>
-        <el-button type="primary" :loading="aiGenerating" @click="generatePath">
-          {{ aiGenerating ? 'AI 生成中（约 10~30 秒）' : '开始生成' }}
-        </el-button>
-      </template>
-    </el-dialog>
-
     <!-- AI 学习助手 -->
     <AIChatDialog :context="aiContext" :suggestions="aiSuggestions" />
   </div>
 </template>
 
 <script setup>
-import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
+import { ref, computed, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
-import { Plus, MagicStick, Aim, Calendar, Loading } from '@element-plus/icons-vue'
+import { Plus, MagicStick, Aim, Calendar } from '@element-plus/icons-vue'
 import request from '../utils/request'
 import AIChatDialog from '../components/AIChatDialog.vue'
 
@@ -222,106 +154,7 @@ const openCreateDlg = () => {
   createDlg.value = true
 }
 
-// ── AI 生成路径 ────────────────────────────────────────────────────
-const aiDlg = ref(false)
-const aiGenerating = ref(false)
-const aiLoadingChapters = ref(false)
-const chapterTree = ref([])   // [{course_id, course_name, chapters:[{id,name}]}]
-const aiForm = ref({ major_id: null, chapter_ids: [], title: '', description: '', learning_goal: '', date_range: [] })
-
-// 生成中分阶段提示：按时间推进显示 AI 当前在做什么，提升用户等待体验
-const AI_GEN_STAGES = [
-  '正在分析所选章节的内容…',
-  '拆解知识点并识别关键概念…',
-  '建立知识点之间的依赖关系…',
-  '生成学习节点与推荐学习顺序…',
-  '收尾整理，即将完成…',
-]
-const aiGenStageIdx = ref(0)
-const aiGenStageTimer = ref(null)
-const aiGenStage = computed(() => AI_GEN_STAGES[aiGenStageIdx.value])
-
-const startAiGenStage = () => {
-  aiGenStageIdx.value = 0
-  if (aiGenStageTimer.value) clearInterval(aiGenStageTimer.value)
-  aiGenStageTimer.value = setInterval(() => {
-    if (aiGenStageIdx.value < AI_GEN_STAGES.length - 1) {
-      aiGenStageIdx.value++
-    }
-  }, 5000)
-}
-const stopAiGenStage = () => {
-  if (aiGenStageTimer.value) {
-    clearInterval(aiGenStageTimer.value)
-    aiGenStageTimer.value = null
-  }
-}
-
-const openAiDlg = () => {
-  aiForm.value = { major_id: null, chapter_ids: [], title: '', description: '', learning_goal: '', date_range: [] }
-  chapterTree.value = []
-  aiGenStageIdx.value = 0
-  aiDlg.value = true
-}
-
-// 选定专业后：拉课程列表，再按课程拉章节，聚成分组结构
-const loadChapterTree = async (majorId) => {
-  aiForm.value.chapter_ids = []
-  chapterTree.value = []
-  if (!majorId) return
-  aiLoadingChapters.value = true
-  try {
-    const res = await request.get('/api/courses', { params: { major_id: majorId } })
-    const courses = res.data || []
-    const groups = await Promise.all(courses.map(async (c) => {
-      try {
-        const r = await request.get('/api/chapters', { params: { course_id: c.id } })
-        return { course_id: c.id, course_name: c.name, chapters: r.data || [] }
-      } catch (e) {
-        return { course_id: c.id, course_name: c.name, chapters: [] }
-      }
-    }))
-    chapterTree.value = groups.filter(g => g.chapters.length > 0)
-    if (chapterTree.value.length === 0) {
-      ElMessage.warning('该专业下暂无章节，请先在课程管理中创建')
-    }
-  } catch (e) { /* 拦截器已提示 */ }
-  aiLoadingChapters.value = false
-}
-
-const generatePath = async () => {
-  if (!aiForm.value.major_id || !aiForm.value.title.trim()) {
-    ElMessage.warning('请选择专业并填写路径标题')
-    return
-  }
-  if (!aiForm.value.chapter_ids.length) {
-    ElMessage.warning('请至少选择一个章节')
-    return
-  }
-  aiGenerating.value = true
-  startAiGenStage()
-  try {
-    const payload = {
-      major_id: aiForm.value.major_id,
-      chapter_ids: aiForm.value.chapter_ids,
-      title: aiForm.value.title,
-      description: aiForm.value.description,
-      learning_goal: aiForm.value.learning_goal,
-      start_date: aiForm.value.date_range?.[0] || null,
-      target_end_date: aiForm.value.date_range?.[1] || null,
-    }
-    const res = await request.post('/api/learning/paths/ai-generate', payload)
-    const d = res.data
-    ElMessage.success(
-      `生成完成：新建知识点 ${d.kp_created} 个（复用 ${d.kp_existing} 个）、关系边 ${d.edges_created} 条、节点 ${d.nodes_created} 个`
-    )
-    aiDlg.value = false
-    router.push(`/learning/paths/${d.id}`)
-  } catch (e) { /* 拦截器已提示 */ }
-  aiGenerating.value = false
-  stopAiGenStage()
-}
-
+// ── AI 生成路径已收敛到 /learning/dashboard?mode=free，本页只保留路径管理 ──
 const progressColor = '#06b6d4'
 
 const loadMajors = async () => {
@@ -405,11 +238,6 @@ const daysLeft = (p) => {
 onMounted(() => {
   loadMajors()
   loadPaths()
-})
-
-// 组件卸载时兜底清理阶段定时器，避免泄漏
-onBeforeUnmount(() => {
-  stopAiGenStage()
 })
 </script>
 
@@ -560,79 +388,6 @@ onBeforeUnmount(() => {
   color: var(--text-muted);
   margin-top: -4px;
   line-height: 1.5;
-}
-
-/* AI 生成中加载提示 */
-.ai-gen-loading {
-  display: flex;
-  align-items: center;
-  gap: 14px;
-  background: linear-gradient(135deg, rgba(6, 182, 212, 0.08) 0%, rgba(99, 102, 241, 0.08) 100%);
-  border: 1px solid rgba(6, 182, 212, 0.28);
-  border-radius: 12px;
-  padding: 16px 18px;
-  margin: 4px 0 16px;
-}
-
-.gen-spinner {
-  font-size: 26px;
-  color: #06b6d4;
-  animation: ai-gen-spin 1.4s linear infinite;
-  flex-shrink: 0;
-}
-
-@keyframes ai-gen-spin {
-  from { transform: rotate(0deg); }
-  to { transform: rotate(360deg); }
-}
-
-.gen-body {
-  flex: 1;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  min-width: 0;
-}
-
-.gen-title {
-  font-size: 14px;
-  font-weight: 600;
-  color: var(--text-primary);
-}
-
-/* :key 变化触发淡入，让阶段切换更柔和 */
-.gen-step {
-  font-size: 12.5px;
-  color: var(--text-muted);
-  animation: ai-gen-fade 0.4s ease;
-}
-
-@keyframes ai-gen-fade {
-  from { opacity: 0; transform: translateY(4px); }
-  to { opacity: 1; transform: translateY(0); }
-}
-
-.gen-dots {
-  display: flex;
-  gap: 5px;
-  flex-shrink: 0;
-}
-
-.gen-dots span {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: #06b6d4;
-  opacity: 0.4;
-  animation: ai-gen-pulse 1.2s ease-in-out infinite;
-}
-
-.gen-dots span:nth-child(2) { animation-delay: 0.2s; }
-.gen-dots span:nth-child(3) { animation-delay: 0.4s; }
-
-@keyframes ai-gen-pulse {
-  0%, 100% { opacity: 0.3; transform: scale(0.8); }
-  50% { opacity: 1; transform: scale(1.15); }
 }
 
 .empty-tip {

@@ -66,6 +66,7 @@
             </div>
             <div class="mat-excerpt">{{ m.excerpt || '（无正文）' }}</div>
             <div class="mat-meta">
+              <span v-if="m.knowledge_point_name" class="mat-kp">所属知识点：{{ m.knowledge_point_name }}</span>
               <span v-if="m.subject">{{ m.subject }}</span>
               <span v-if="m.difficulty">· 难度 {{ m.difficulty }}</span>
               <span>· 👁 {{ m.views }}</span>
@@ -492,6 +493,7 @@ async function openFromQuery() {
 .mat-title { font-weight: 600; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .mat-excerpt { color: #606266; font-size: 13px; margin: 4px 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .mat-meta { color: #909399; font-size: 12px; display: flex; gap: 6px; flex-wrap: wrap; }
+.mat-kp { color: #6366f1; }
 .mat-ops { flex-shrink: 0; }
 .view-head { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; flex-wrap: wrap; }
 .view-meta { color: #909399; font-size: 12px; flex: 1; }
