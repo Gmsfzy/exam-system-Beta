@@ -114,6 +114,19 @@ def api_wrong_list():
         items.append(_wrong_record_to_dict(r, hide_answer=gate_cache[key],
                                            source_title=hw_titles.get(r.source_id)))
 
+    # v7.43 方案 A6：错题反查规范化知识点（与 my-knowledge 同款 JOIN，一次 IN 批量），错题卡可「去学」直达
+    qids = [r.question_id for r in records if r.question_id]
+    kp_by_q = defaultdict(list)
+    if qids:
+        kp_rows = db.session.query(question_knowledge_point.c.question_id,
+                                   KnowledgePoint.id, KnowledgePoint.name) \
+            .join(KnowledgePoint, KnowledgePoint.id == question_knowledge_point.c.knowledge_point_id) \
+            .filter(question_knowledge_point.c.question_id.in_(qids)).all()
+        for qid, kid, kname in kp_rows:
+            kp_by_q[qid].append({'id': kid, 'name': kname})
+    for r, it in zip(records, items):
+        it['kps'] = kp_by_q.get(r.question_id, [])
+
     return jsonify({
         'total': total,
         'page': page,
@@ -478,7 +491,25 @@ def api_practice_history():
 _TASK_TYPES = ('knowledge_point', 'resource', 'practice', 'custom')
 
 
-def _task_to_dict(t):
+def _kp_path_map(kp_ids):
+    """v7.43 方案 A7一期：{kp_id: [{path_id, title}]} 知识点→学习路径反查，一次 IN join 批量，杜绝逐任务查"""
+    ids = sorted({k for k in kp_ids if k})
+    if not ids:
+        return {}
+    rows = db.session.query(LearningPathNode.knowledge_point_id, LearningPathNode.path_id, LearningPath.title) \
+        .join(LearningPath, LearningPathNode.path_id == LearningPath.id) \
+        .filter(LearningPathNode.knowledge_point_id.in_(ids)).all()
+    out = defaultdict(list)
+    seen = set()
+    for _kp, _pid, _ptitle in rows:
+        if (_kp, _pid) in seen:
+            continue
+        seen.add((_kp, _pid))
+        out[_kp].append({'path_id': _pid, 'title': _ptitle})
+    return out
+
+
+def _task_to_dict(t, kp_paths=None):
     kp = t.knowledge_point
     return {
         'id': t.id, 'plan_id': t.plan_id, 'title': t.title,
@@ -495,10 +526,12 @@ def _task_to_dict(t):
         'status': t.status,
         'done_at': iso_local(t.done_at) if t.done_at else None,
         'order_num': t.order_num,
+        # v7.43 方案 A7一期：任务KP反查所在路径，计划卡上给「🛤 路径」互认入口
+        'in_paths': (kp_paths or {}).get(t.knowledge_point_id, []),
     }
 
 
-def _plan_to_dict(p):
+def _plan_to_dict(p, kp_paths=None):
     tasks = p.tasks
     done = sum(1 for t in tasks if t.status == 'done')
     total = len(tasks)
@@ -540,7 +573,7 @@ def _plan_to_dict(p):
         'start_date': p.start_date.isoformat() if p.start_date else None,
         'end_date': p.end_date.isoformat() if p.end_date else None,
         'created_at': iso_local(p.created_at),
-        'tasks': [_task_to_dict(t) for t in tasks],
+        'tasks': [_task_to_dict(t, kp_paths) for t in tasks],
     }
 
 
@@ -553,10 +586,12 @@ def api_plan_list():
 
     plans = StudyPlan.query.filter_by(user_id=user.id) \
         .order_by(StudyPlan.created_at.desc()).all()
+    # v7.43 方案 A7一期：全部任务一次 IN 批量反查所在路径（_kp_path_map），严禁逐任务查
+    kp_paths = _kp_path_map([t.knowledge_point_id for p in plans for t in p.tasks])
     out = []
     changed = False
     for p in plans:
-        d = _plan_to_dict(p)  # 内部会按任务实况流转 plan.status
+        d = _plan_to_dict(p, kp_paths)  # 内部会按任务实况流转 plan.status
         if p in db.session.dirty:
             changed = True
         out.append(d)
@@ -575,7 +610,7 @@ def api_plan_detail(plan_id):
     # 计划是私人账本，别人的 id 与不存在同返回，不泄漏标题
     if not plan or plan.user_id != user.id:
         return jsonify({'message': '学习计划不存在'}), 404
-    d = _plan_to_dict(plan)
+    d = _plan_to_dict(plan, _kp_path_map([t.knowledge_point_id for t in plan.tasks]))
     if plan in db.session.dirty:
         db.session.commit()   # 同上：任务全完时这里会落库状态流转
     return jsonify(d)
@@ -1576,7 +1611,7 @@ def _node_has_ref(node):
                 or node.url or node.content or node.file_name)
 
 
-def _node_to_dict(n, progress=None):
+def _node_to_dict(n, progress=None, extras=None):
     kp = n.knowledge_point
     chapter = n.chapter
     d = {
@@ -1598,7 +1633,31 @@ def _node_to_dict(n, progress=None):
         'file_url': f'/uploads/{n.file_name}' if n.file_name else None,
         'progress_status': progress.status if progress else None,
     }
+    # v7.43 方案 A4：节点补「本人资料数 + 衰减后掌握度」，数据由调用方批量预取，
+    # 这里只查表不发 SQL，防 N+1；掌握度口径与 my-knowledge 一致（走 eng 衰减，不裸读 level）
+    if extras:
+        mat_count, mastery = extras.get(n.knowledge_point_id, (0, None))
+        d['material_count'] = mat_count
+        d['mastery_shown'] = mastery
     return d
+
+
+def _node_kp_extras(user_id, kp_ids):
+    """批量取 {kp_id: (本人active资料数, 衰减后掌握度)}：两条 IN 查询，严禁逐节点查。"""
+    ids = [k for k in set(kp_ids) if k]
+    if not ids:
+        return {}
+    now = utcnow()
+    mat_rows = db.session.query(StudyMaterial.knowledge_point_id, func.count(StudyMaterial.id)) \
+        .filter(StudyMaterial.user_id == user_id, StudyMaterial.status == 'active',
+                StudyMaterial.knowledge_point_id.in_(ids)) \
+        .group_by(StudyMaterial.knowledge_point_id).all()
+    mat_map = {k: c for k, c in mat_rows}
+    mastery_map = {}
+    for m in KnowledgeMastery.query.filter(KnowledgeMastery.user_id == user_id,
+                                           KnowledgeMastery.knowledge_point_id.in_(ids)).all():
+        mastery_map[m.knowledge_point_id] = eng.decayed_level(m.level, m.last_verified_at, now)
+    return {k: (mat_map.get(k, 0), mastery_map.get(k)) for k in ids}
 
 
 def _path_to_dict(p, enrollment=None, current_user_id=None):
@@ -2218,8 +2277,27 @@ def api_path_detail(path_id):
         return jsonify({'message': '该路径未公开，无法查看'}), 403
 
     progs = {p.node_id: p for p in UserNodeProgress.query.filter_by(user_id=user.id, path_id=path_id).all()}
+    extras = _node_kp_extras(user.id, [n.knowledge_point_id for n in path.nodes])
     d = _path_to_dict(path, enrollment, user.id)
-    d['nodes'] = [_node_to_dict(n, progs.get(n.id)) for n in path.nodes]
+    d['nodes'] = [_node_to_dict(n, progs.get(n.id), extras) for n in path.nodes]
+    # v7.43 方案 A7一期：路径↔计划互认——本路径 KP 命中的我进行中计划任务（一次 IN join，截 8 条防长列表）
+    kp_ids = sorted({n.knowledge_point_id for n in path.nodes if n.knowledge_point_id})
+    linked = []
+    if kp_ids:
+        lt_rows = db.session.query(StudyPlanTask, StudyPlan) \
+            .join(StudyPlan, StudyPlanTask.plan_id == StudyPlan.id) \
+            .filter(StudyPlan.user_id == user.id, StudyPlan.status == 'active',
+                    StudyPlanTask.knowledge_point_id.in_(kp_ids),
+                    StudyPlanTask.status != 'done') \
+            .order_by(func.coalesce(StudyPlanTask.due_date, date(9999, 12, 31))) \
+            .limit(8).all()
+        today = local_today()
+        linked = [{'task_id': t.id, 'title': t.title, 'plan_id': pl.id, 'plan_title': pl.title,
+                   'due_date': t.due_date.isoformat() if t.due_date else None,
+                   'overdue': bool(t.due_date and t.due_date < today),
+                   'knowledge_point_id': t.knowledge_point_id}
+                  for t, pl in lt_rows]
+    d['linked_tasks'] = linked
     return jsonify(d)
 
 
@@ -3686,6 +3764,7 @@ def api_enrollment_progress(eid):
     nodes = LearningPathNode.query.filter_by(path_id=enr.path_id) \
         .order_by(LearningPathNode.order_num).all()
 
+    extras = _node_kp_extras(user.id, [n.knowledge_point_id for n in nodes])
     return jsonify({
         'enrollment': {
             'id': enr.id, 'path_id': enr.path_id, 'status': enr.status,
@@ -3694,7 +3773,7 @@ def api_enrollment_progress(eid):
             'current_node_id': enr.current_node_id,
             'enrolled_at': iso_local(enr.enrolled_at),
         },
-        'nodes': [_node_to_dict(n, progs.get(n.id)) for n in nodes],
+        'nodes': [_node_to_dict(n, progs.get(n.id), extras) for n in nodes],
     })
 
 
@@ -3989,12 +4068,15 @@ def api_today():
                 FocusSession.started_at < day_start + timedelta(days=1)).all()
     focus_today_sec = sum(f.actual_sec or 0 for f in today_focus)
 
-    # 2) 今日待办任务：active 计划未完成任务，按 order 取前 8
+    # 2) 今日待办任务：active 计划未完成任务。v7.43 方案 A2：逾期优先 + 截止日升序
+    #    （以前无排序取前 8，computed 了 overdue 却不置顶，逾期任务反而可能被截断看不见）
     plans = StudyPlan.query.filter_by(user_id=user.id, status='active').all()
     todo = []
+    todo_total = 0
     for p in plans:
         for t in p.tasks:
             if t.status != 'done':
+                todo_total += 1
                 todo.append({
                     'task_id': t.id, 'plan_id': p.id, 'plan_title': p.title,
                     'title': t.title, 'task_type': t.task_type,
@@ -4005,10 +4087,34 @@ def api_today():
                     'due_date': t.due_date.isoformat() if t.due_date else None,
                     'overdue': bool(t.due_date and t.due_date < today),
                 })
-                if len(todo) >= 8:
-                    break
-        if len(todo) >= 8:
-            break
+    todo.sort(key=lambda x: (not x['overdue'],
+                             x['due_date'] or '9999-12-31', x['task_id']))
+    todo = todo[:8]
+
+    # 2.1) v7.43 方案 A2：任务↔资料互认（material.task_id 外键 v7.9 就建好了，今日页一直没接）。
+    #      一次 GROUP BY 批量计数后回填，严禁循环查询。
+    if todo:
+        mat_rows = db.session.query(StudyMaterial.task_id, func.count(StudyMaterial.id)) \
+            .filter(StudyMaterial.user_id == user.id, StudyMaterial.status == 'active',
+                    StudyMaterial.task_id.in_([x['task_id'] for x in todo])) \
+            .group_by(StudyMaterial.task_id).all()
+        mat_by_task = dict(mat_rows)
+        for x in todo:
+            x['material_count'] = mat_by_task.get(x['task_id'], 0)
+
+    # 2.2) v7.43 方案 A2：我的知识资产概览——今日学习页以前只能看到任务，
+    #      看不到自己沉淀的资料；最近 3 份 + 今日/近7天产出计数（单用户索引查询）。
+    day_start_dt = day_start
+    week_start = day_start - timedelta(days=6)
+    recent_rows = StudyMaterial.query.filter_by(user_id=user.id, status='active') \
+        .order_by(StudyMaterial.updated_at.desc()).limit(30).all()
+    recent_materials = [{'id': m.id, 'kind': m.kind, 'title': m.title,
+                         'updated_at': iso_local(m.updated_at)} for m in recent_rows[:3]]
+    material_stats = {
+        'total': StudyMaterial.query.filter_by(user_id=user.id, status='active').count(),
+        'today_new': sum(1 for m in recent_rows if m.created_at and m.created_at >= day_start_dt),
+        'week_new': sum(1 for m in recent_rows if m.created_at and m.created_at >= week_start),
+    }
 
     # 3) 到期复习队列（前 10 概览，完整队列走 /reviews/due）
     due_items = ReviewItem.query.filter_by(user_id=user.id, status='pending') \
@@ -4061,6 +4167,9 @@ def api_today():
         'running_focus': _focus_to_dict(running_focus) if running_focus else None,
         'week_days': week,
         'todo_tasks': todo,
+        'todo_total': todo_total,
+        'recent_materials': recent_materials,
+        'material_stats': material_stats,
         'daily_tasks': [_daily_task_to_dict(t) for t in daily_tasks],
         'due_reviews': due_reviews,
         'due_review_count': due_count,
@@ -4583,6 +4692,9 @@ def api_my_knowledge():
     for mt in mats:
         mat_map[mt.knowledge_point_id].append({'id': mt.id, 'kind': mt.kind, 'title': mt.title})
 
+    # v7.43 方案 A6：反链「该 KP 属于哪些学习路径」，一次 IN join 批量（A7 的 _kp_path_map 同源）
+    paths_map = _kp_path_map(kp_ids)
+
     now = utcnow()
     # 未掌握错题总数（按题目→KP 映射累加，仅作风险参考）
     wrong_qids = [w.question_id for w in WrongAnswerRecord.query.filter_by(
@@ -4626,6 +4738,7 @@ def api_my_knowledge():
             'materials': mat_map.get(kp.id, [])[:_KNOWLEDGE_MATERIAL_LIMIT],
             'material_count': len(mat_map.get(kp.id, [])),
             'wrong_count': wrong_kp_count.get(kp.id, 0),
+            'in_paths': paths_map.get(kp.id, []),   # v7.43 A6：路径反链
             'last_verified_at': iso_local(m.last_verified_at) if m else None,
         })
 
@@ -7589,13 +7702,14 @@ def api_material_generate():
 
 @api_learning_bp.route('/learning/materials', methods=['GET'])
 def api_material_list():
-    """我的资料库：支持关键词/类型/文件夹/收藏（favorite=1 看收藏）筛选"""
+    """我的资料库：支持关键词/类型/文件夹/知识点/收藏（favorite=1 看收藏）筛选"""
     user = verify_token()
     if not user:
         return jsonify({'message': '未登录'}), 401
     q = (request.args.get('q') or '').strip()
     kind = request.args.get('kind')
     folder_id = request.args.get('folder_id', type=int)
+    kp_id = request.args.get('knowledge_point_id', type=int)
     fav_only = request.args.get('favorite') == '1'
 
     if fav_only:
@@ -7613,6 +7727,10 @@ def api_material_list():
             query = query.filter(StudyMaterial.kind == kind)
         if folder_id is not None:
             query = query.filter(StudyMaterial.folder_id == folder_id)
+        # v7.43 方案 A1：节点学习页按知识点就地列本人资料（口径与 my-knowledge 的
+        # 资料桥一致：只认本人 active，他人公开资料不混进「我的」视图）
+        if kp_id:
+            query = query.filter(StudyMaterial.knowledge_point_id == kp_id)
         mats = query.order_by(StudyMaterial.updated_at.desc()).limit(200).all()
     return jsonify({'items': [_material_to_dict(m, current_user_id=user.id) for m in mats],
                     'total': len(mats), 'kind_groups': _kind_groups(user)})

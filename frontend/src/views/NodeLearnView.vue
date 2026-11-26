@@ -38,16 +38,35 @@
       </div>
 
       <div class="content-grid">
-        <!-- 学习资源 -->
-        <div class="panel">
+        <!-- 学习资源：上区我的学习资料（v7.43 A1 接真数据），下区外部资源（旧表保留不动） -->
+        <div ref="resPanelEl" class="panel" :class="{ 'res-focus': resFocused }">
           <div class="panel-head">
             <h2>学习资源</h2>
             <el-button size="small" @click="openAddResource">
               <el-icon><Plus /></el-icon> 添加资源
             </el-button>
           </div>
-          <el-empty v-if="resources.length === 0" description="暂无学习资源" :image-size="70" />
-          <div v-else class="resource-list">
+
+          <div v-if="myMaterials.length" class="mat-list">
+            <div class="res-zone-label">我的学习资料</div>
+            <div v-for="m in myMaterials" :key="'m' + m.id" class="resource-item mat-item" @click="openMaterial(m)">
+              <div class="resource-icon mat"><el-icon :size="18"><Document /></el-icon></div>
+              <div class="resource-body">
+                <span class="resource-title">{{ m.title }}</span>
+                <span class="resource-type">{{ matKindLabel(m.kind) }} · {{ m.source === 'ai' ? 'AI 生成' : '手写' }}</span>
+              </div>
+              <el-button size="small" text type="primary" @click.stop="openMaterial(m)">打开 →</el-button>
+            </div>
+          </div>
+          <div v-else-if="node.knowledge_point_id" class="mat-empty">
+            此知识点还没有你的学习资料
+            <el-button size="small" text type="primary" @click="$router.push('/learning/materials')">去资料库生成 →</el-button>
+          </div>
+
+          <div v-if="resources.length" class="res-zone-label" :class="{ spaced: myMaterials.length }">外部资源</div>
+          <el-empty v-if="resources.length === 0 && myMaterials.length" :image-size="46"
+                    description="暂无外部资源，点右上角可补充视频/外链" />
+          <div v-if="resources.length" class="resource-list">
             <div v-for="r in resources" :key="r.id" class="resource-item">
               <div class="resource-icon" :class="r.type">
                 <el-icon :size="18">
@@ -73,6 +92,8 @@
               <el-button size="small" text type="danger" @click="deleteResource(r)">删除</el-button>
             </div>
           </div>
+          <el-empty v-if="resources.length === 0 && !myMaterials.length && !node.knowledge_point_id"
+                    description="暂无学习资源" :image-size="70" />
         </div>
 
         <!-- 配套题目 -->
@@ -226,7 +247,7 @@
 </template>
 
 <script setup>
-import { ref, reactive, computed, onMounted, watch } from 'vue'
+import { ref, reactive, computed, onMounted, watch, nextTick } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { ArrowLeft, Plus, VideoPlay, Link, EditPen, Document, AlarmClock, MagicStick } from '@element-plus/icons-vue'
@@ -242,6 +263,7 @@ const path = ref(null)
 const node = ref(null)
 const loading = ref(true)
 const resources = ref([])
+const myMaterials = ref([])   // v7.43 A1：本人挂在此知识点上的 StudyMaterial
 const questions = ref([])
 const resDlg = ref(false)
 const savingRes = ref(false)
@@ -390,9 +412,22 @@ const loadPath = async () => {
       ElMessage.error('节点不存在或不属于该路径')
       return
     }
-    await Promise.all([loadResources(), loadQuestions()])
+    await Promise.all([loadResources(), loadMyMaterials(), loadQuestions()])
+    focusFromQuery()
   } catch (e) { /* 拦截器已提示 */ }
   loading.value = false
+}
+
+// v7.43 A4：路径详情页带 ?focus=materials 进来时，滚动定位并短暂高亮资料区
+const resPanelEl = ref(null)
+const resFocused = ref(false)
+function focusFromQuery() {
+  if (route.query.focus !== 'materials') return
+  nextTick(() => {
+    resPanelEl.value?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    resFocused.value = true
+    setTimeout(() => { resFocused.value = false }, 5000)
+  })
 }
 
 const loadResources = async () => {
@@ -405,6 +440,25 @@ const loadResources = async () => {
     resources.value = res.data || []
   } catch (e) { resources.value = [] }
 }
+
+// v7.43 方案 A1：真资料在 study_material（旧 learning_resource 全库 0 行，节点页因此永远空）。
+// 复用资料库列表端点新增的 knowledge_point_id 过滤，只列本人 active 资料。
+const MAT_KIND_NAMES = {
+  mindmap: '讲义+导图', lesson_plan: '教案', lecture: '结构化讲义', summary: '摘要',
+  quiz: '练习题集', video_script: '视频脚本', manual: '手写资料',
+}
+const matKindLabel = (k) => MAT_KIND_NAMES[k] || k
+
+const loadMyMaterials = async () => {
+  const kpId = node.value?.knowledge_point_id
+  if (!kpId) { myMaterials.value = []; return }
+  try {
+    const res = await request.get('/api/learning/materials', { params: { knowledge_point_id: kpId } })
+    myMaterials.value = res.data.items || []
+  } catch (e) { myMaterials.value = [] }
+}
+
+const openMaterial = (m) => router.push(`/learning/materials?material=${m.id}`)
 
 const loadQuestions = async () => {
   if (!node.value?.knowledge_point_id) {
@@ -640,6 +694,15 @@ onMounted(() => {
 .resource-icon.external_link { background: linear-gradient(135deg, #6366f1 0%, #8b5cf6 100%); }
 .resource-icon.exercise { background: linear-gradient(135deg, #10b981 0%, #059669 100%); }
 
+/* v7.43 A1：我的学习资料区 */
+.panel.res-focus { border-color: #06b6d4; box-shadow: 0 0 0 3px rgba(6, 182, 212, 0.18); transition: all 0.3s; }
+.res-zone-label { font-size: 12px; font-weight: 600; color: var(--text-muted); margin: 2px 0; }
+.res-zone-label.spaced { margin-top: 12px; padding-top: 10px; border-top: 1px dashed var(--border-color); }
+.resource-icon.mat { background: linear-gradient(135deg, #8b5cf6 0%, #6366f1 100%); }
+.resource-item.mat-item { cursor: pointer; transition: border-color 0.2s, background 0.2s; }
+.resource-item.mat-item:hover { border-color: rgba(6, 182, 212, 0.45); background: rgba(6, 182, 212, 0.05); }
+.mat-empty { font-size: 12.5px; color: var(--text-muted); display: flex; align-items: center; gap: 4px; flex-wrap: wrap; padding: 2px 0; }
+
 .resource-body {
   flex: 1;
   min-width: 0;
@@ -713,6 +776,7 @@ onMounted(() => {
   line-height: 1.5;
   display: -webkit-box;
   -webkit-line-clamp: 2;
+  line-clamp: 2;
   -webkit-box-orient: vertical;
   overflow: hidden;
 }

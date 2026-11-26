@@ -144,6 +144,11 @@
                   :clearable="true" @update:model-value="(v) => setTaskDue(p, t, v)"
                 />
               </span>
+              <!-- v7.43 方案 A7一期：任务KP命中学习路径时给互认入口，直达路径详情 -->
+              <span v-if="(t.in_paths || []).length" class="task-paths">
+                <a v-for="pt in t.in_paths.slice(0, 2)" :key="pt.path_id" class="task-path-link"
+                   @click="$router.push(`/learning/paths/${pt.path_id}`)">🛤 {{ pt.title }} →</a>
+              </span>
               <!-- 刷题任务：答题自动核销进度 -->
               <div v-if="t.task_type === 'practice' && t.question_count && t.status !== 'done'" class="task-progress">
                 <el-progress
@@ -171,6 +176,27 @@
           <el-date-picker v-model="newTaskDue" type="date" size="small" value-format="YYYY-MM-DD"
             placeholder="截止日" style="width: 130px" />
           <el-button size="small" type="primary" plain @click="addTask(p)">添加</el-button>
+        </div>
+
+        <!-- 本计划已产出的文档（v7.43 方案 A3：就地列出，不必去资料库翻；后端 L2185 早就备好只是没接） -->
+        <div class="plan-docs">
+          <div class="plan-docs-head" @click="togglePlanDocs(p)">
+            <span class="pd-title">📄 本计划文档<template v="planDocs[p.id]?.length">（{{ planDocs[p.id].length }}）</template></span>
+            <el-button size="small" text type="primary">{{ planDocOpen[p.id] ? '收起' : '展开' }}</el-button>
+          </div>
+          <div v-if="planDocOpen[p.id]" class="plan-docs-body">
+            <div v-if="planDocLoading[p.id]" class="pd-loading">加载中...</div>
+            <template v-else-if="(planDocs[p.id] || []).length">
+              <div v-for="m in planDocs[p.id]" :key="m.id" class="pd-item" @click="openPlanDoc(m)">
+                <el-tag size="small" effect="plain">{{ kindNameOf(null, m.kind) }}</el-tag>
+                <span class="pd-name">{{ m.title }}</span>
+                <span v-if="m.task_title" class="pd-task">{{ clipTask(m.task_title) }}</span>
+                <el-button size="small" text type="primary">查看 →</el-button>
+              </div>
+              <div class="pd-more" @click="goMaterials">到资料库管理全部 →</div>
+            </template>
+            <div v-else class="pd-empty">还没有产出文档，点下方「📄 生成学习文档」一键逐任务投料</div>
+          </div>
         </div>
 
         <div class="plan-actions">
@@ -820,6 +846,8 @@ function announceDocFinish() {
   const name = docKindName.value || '学习文档'
   const done = docInfo.value.done || 0
   const failed = docInfo.value.failed || 0
+  // v7.43 A3：跑完顺手刷新该计划的就地文档清单（展开着才拉，不打扰其它卡片）
+  if (done && docPlan.value && planDocOpen.value[docPlan.value.id]) loadPlanDocs(docPlan.value.id)
   if (!done && !failed) return ElMessage.info(`本批「${name}」没有需要生成的任务`)
   ElMessage({
     type: failed ? 'warning' : 'success',
@@ -893,6 +921,36 @@ function goMaterials() {
   docDlg.value = false
   router.push('/learning/materials')
 }
+
+// ── v7.43 方案 A3：本计划文档就地列出（接现成 GET /learning/plans/<id>/materials）──
+// 后端已把同份清单连同 task_title 算好（L2185-2202），以前只有「前往资料库」一个大按钮，
+// 用户离开上下文去大库自己翻；这里就地展开，点开走资料库既有通知深链模式。
+const planDocs = ref({})       // planId -> [material]
+const planDocOpen = ref({})    // planId -> bool
+const planDocLoading = ref({})
+
+async function loadPlanDocs(pid) {
+  planDocLoading.value = { ...planDocLoading.value, [pid]: true }
+  try {
+    const res = await request.get(`/api/learning/plans/${pid}/materials`)
+    planDocs.value = { ...planDocs.value, [pid]: res.data.items || [] }
+  } catch (e) {
+    planDocs.value = { ...planDocs.value, [pid]: [] }
+  }
+  planDocLoading.value = { ...planDocLoading.value, [pid]: false }
+}
+
+function togglePlanDocs(p) {
+  planDocOpen.value = { ...planDocOpen.value, [p.id]: !planDocOpen.value[p.id] }
+  if (planDocOpen.value[p.id] && !planDocs.value[p.id]) loadPlanDocs(p.id)
+}
+
+function openPlanDoc(m) {
+  // 与通知直达同一模式（Layout.vue /materials?material=<id>），MaterialLibrary  Mount 时自动打开那一份
+  router.push(`/learning/materials?material=${m.id}`)
+}
+
+function clipTask(t) { return t && t.length > 18 ? t.slice(0, 18) + '…' : t }
 
 onUnmounted(stopDocPoll)
 
@@ -995,6 +1053,21 @@ watch(() => route.query.plan, () => focusFromQuery())
 .doc-batch-nums { display: flex; gap: 14px; flex-wrap: wrap; font-size: 12px; color: var(--text-muted); margin: 10px 0; }
 .doc-batch-nums .doc-fail { color: #ef4444; }
 
+/* v7.43 A3：本计划就地文档区 */
+.plan-docs { margin: 10px 0 4px; border-top: 1px dashed var(--border-color); padding-top: 8px; }
+.plan-docs-head { display: flex; justify-content: space-between; align-items: center; cursor: pointer; }
+.pd-title { font-size: 13px; color: var(--text-secondary, var(--text-muted)); font-weight: 600; }
+.plan-docs-body { margin-top: 6px; display: flex; flex-direction: column; gap: 4px; }
+.pd-loading, .pd-empty { font-size: 12px; color: var(--text-muted); padding: 4px 0; }
+.pd-item {
+  display: flex; align-items: center; gap: 8px; padding: 5px 8px; border-radius: 8px;
+  background: var(--bg-tertiary, rgba(100, 116, 139, 0.08)); cursor: pointer; transition: background 0.2s;
+}
+.pd-item:hover { background: rgba(6, 182, 212, 0.1); }
+.pd-name { font-size: 12.5px; color: var(--text-primary); flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pd-task { font-size: 11px; color: var(--text-muted); white-space: nowrap; }
+.pd-more { font-size: 12px; color: #06b6d4; cursor: pointer; align-self: flex-end; }
+
 .progress-wrap { margin-bottom: 12px; display: flex; align-items: center; gap: 12px; }
 .progress-wrap .el-progress { flex: 1; }
 
@@ -1021,6 +1094,10 @@ watch(() => route.query.plan, () => focusFromQuery())
 .drag-handle:active { cursor: grabbing; }
 .task-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .task-title { font-size: 13px; color: var(--text-primary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* v7.43 A7一期：任务→路径互认胶囊 */
+.task-paths { display: flex; gap: 8px; flex-wrap: wrap; }
+.task-path-link { font-size: 12px; color: #06b6d4; cursor: pointer; }
+.task-path-link:hover { text-decoration: underline; }
 .type-ico { margin-right: 4px; }
 .auto-badge { margin-left: 6px; vertical-align: middle; }
 .task-meta { display: flex; gap: 6px; align-items: center; }

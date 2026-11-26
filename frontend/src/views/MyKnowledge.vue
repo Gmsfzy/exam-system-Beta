@@ -14,11 +14,12 @@
       </div>
     </div>
 
-    <!-- 本页是个人知识资产库，不充当练习入口：空态只说明“积累从哪来”，不往刷题引 -->
+    <!-- v7.43 方案 A8：空态即引导——说清点亮来源（刷题/生成教案/写笔记）并给直达入口 -->
     <el-empty v-if="!loading && !total"
-              description="还没有积累：在专业路径学过、写过总结的知识点会收录在这里" :image-size="80">
-      <el-button type="primary" @click="$router.push('/learning/paths')">去学习路径</el-button>
-      <el-button @click="$router.push('/learning/materials')">去资料库</el-button>
+              description="还没有积累：刷几道题、用 AI 生成 1 份教案或写一篇总结笔记，即可点亮第一个知识点" :image-size="80">
+      <el-button type="primary" @click="$router.push('/learning/materials')">去资料库生成</el-button>
+      <el-button @click="$router.push('/learning/paths')">去学习路径</el-button>
+      <el-button @click="$router.push('/learning/practice')">去自由刷题</el-button>
     </el-empty>
 
     <template v-else>
@@ -39,7 +40,8 @@
         <div class="cards-area">
           <div v-if="!filteredKps.length" class="panel"><el-empty :image-size="52" description="该范围暂无知识点" /></div>
           <div class="kp-grid">
-            <div v-for="kp in filteredKps" :key="kp.knowledge_point_id" class="panel kp-card">
+            <div v-for="kp in filteredKps" :key="kp.knowledge_point_id" class="panel kp-card"
+                 :data-kp="kp.knowledge_point_id" :class="{ 'kp-focus': kp.knowledge_point_id === focusKpId }">
               <div class="kp-top">
                 <el-progress type="circle" :width="58" :stroke-width="5"
                              :percentage="Math.round(kp.mastery_shown)" :color="masteryColor(kp.mastery_shown)" />
@@ -76,6 +78,11 @@
                     共 {{ kp.material_count }} 份，到资料库看全部 →
                   </li>
                 </ul>
+              </div>
+              <!-- v7.43 方案 A6：KP→路径反链，点击直达路径详情 -->
+              <div v-if="kp.in_paths && kp.in_paths.length" class="kp-paths">
+                <span v-for="p in kp.in_paths" :key="p.path_id" class="kp-path-tag"
+                      @click="$router.push(`/learning/paths/${p.path_id}`)">🛤 属于路径「{{ p.title }}」→</span>
               </div>
               <div class="kp-foot">
                 <span class="kp-time">{{ kp.last_verified_at ? '上次学习 ' + kp.last_verified_at.slice(0, 10) : '尚未学习' }}</span>
@@ -141,7 +148,8 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted, watch } from 'vue'
+import { ref, computed, onMounted, watch, nextTick } from 'vue'
+import { useRoute } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import request from '../utils/request'
 import KnowledgeGraph from '../components/KnowledgeGraph.vue'
@@ -167,7 +175,27 @@ async function load() {
   } catch (e) { /* ignore */ }
   loading.value = false
 }
-onMounted(load)
+onMounted(async () => {
+  await load()
+  focusFromQuery()
+})
+
+// v7.43 方案 A6：/learning/my-knowledge?kp=<id> 深链定位（参照 v7.14 计划深链高亮同款模式），
+// 资料库/错题本的「去学」链接都落在 cards 视图里滚动高亮 5s
+const route = useRoute()
+const focusKpId = ref(null)
+function focusFromQuery() {
+  const kp = Number(route.query.kp)
+  if (!kp) return
+  mode.value = 'list'
+  scope.value = null
+  focusKpId.value = kp
+  nextTick(() => {
+    const el = document.querySelector(`[data-kp="${kp}"]`)
+    if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    setTimeout(() => { focusKpId.value = null }, 5000)
+  })
+}
 
 // 左树数据
 const treeData = computed(() => majors.value.map(m => ({
@@ -325,6 +353,14 @@ async function openMaterial(m) {
 
 .kp-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 14px; }
 .kp-card { padding: 16px; display: flex; flex-direction: column; gap: 10px; }
+/* v7.43 A6：深链定位高亮 + 路径反链胶囊 */
+.kp-card.kp-focus { border-color: #06b6d4; box-shadow: 0 0 0 2px rgba(6, 182, 212, 0.25); }
+.kp-paths { display: flex; flex-direction: column; gap: 4px; }
+.kp-path-tag {
+  font-size: 12px; color: #06b6d4; cursor: pointer;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.kp-path-tag:hover { text-decoration: underline; }
 .kp-top { display: flex; gap: 12px; align-items: center; }
 .kp-info { flex: 1; min-width: 0; }
 .kp-name { font-size: 14px; font-weight: 600; color: var(--text-primary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-bottom: 6px; }
@@ -332,7 +368,7 @@ async function openMaterial(m) {
 .kp-note {
   font-size: 12px; color: var(--text-secondary, var(--text-muted)); background: var(--bg-tertiary);
   border-radius: 8px; padding: 8px 10px; cursor: pointer; line-height: 1.5;
-  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+  display: -webkit-box; -webkit-line-clamp: 2; line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
   min-height: 34px;
 }
 .kp-note.empty { color: var(--text-muted); opacity: 0.8; }

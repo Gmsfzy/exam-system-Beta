@@ -128,7 +128,9 @@
           <div v-for="t in data.todo_tasks" :key="t.task_id" class="task-item plan-item">
             <el-tag size="small" :type="taskTypeColor(t.task_type)" effect="plain">{{ taskTypeLabel(t.task_type) }}</el-tag>
             <div class="plan-task-main">
-              <span class="task-title">{{ t.title }}</span>
+              <span class="task-title">{{ t.title }}
+                <el-tag v-if="t.material_count" size="small" type="success" effect="plain" class="mat-badge" title="该任务已产出学习资料">📄 ×{{ t.material_count }}</el-tag>
+              </span>
               <span class="task-sub"><span class="plan-link" title="直达这份计划" @click="goPlan(t)">{{ t.plan_title }}</span>{{ t.estimated_minutes ? ` · 约 ${t.estimated_minutes} 分钟` : '' }}</span>
               <el-progress v-if="t.task_type === 'practice' && t.question_count"
                            :percentage="Math.min(100, Math.round(t.progress_count / t.question_count * 100))"
@@ -137,7 +139,35 @@
             <el-button size="small" @click="goTask(t)">去完成</el-button>
           </div>
         </div>
-        <el-empty v-else :image-size="52" description="暂无未完成的计划任务" />
+        <div v-if="data.todo_total > data.todo_tasks.length" class="todo-more-tip">已按逾期优先展示前 {{ data.todo_tasks.length }} 条，共 {{ data.todo_total }} 条待办</div>
+        <el-empty v-else-if="!data.todo_tasks.length" :image-size="52" description="暂无未完成的计划任务">
+          <el-button size="small" type="primary" plain @click="$router.push('/learning/repository')">从规划仓选模板</el-button>
+        </el-empty>
+      </div>
+    </div>
+
+    <!-- v7.43 方案 A2：我的学习资产带——今日页以前只有任务，看不到自己沉淀的资料 -->
+    <div class="panel material-strip">
+      <div class="panel-head">
+        <h3>我的学习资产
+          <el-tag v-if="data.material_stats?.today_new" size="small" type="success" effect="plain">今日 +{{ data.material_stats.today_new }}</el-tag>
+          <span v-if="data.material_stats" class="ms-sub">近 7 天 +{{ data.material_stats.week_new }} · 共 {{ data.material_stats.total }} 份</span>
+        </h3>
+        <div class="ms-links">
+          <el-button size="small" text type="primary" @click="$router.push('/learning/materials')">全部资料 →</el-button>
+          <el-button size="small" text type="primary" @click="$router.push('/learning/my-knowledge')">我的知识 →</el-button>
+        </div>
+      </div>
+      <div v-if="(data.recent_materials || []).length" class="mat-cards">
+        <div v-for="m in data.recent_materials" :key="m.id" class="mat-card" @click="$router.push(`/learning/materials?material=${m.id}`)">
+          <span class="mc-kind">{{ matKindLabel(m.kind) }}</span>
+          <span class="mc-title">{{ m.title }}</span>
+          <span class="mc-time">{{ (m.updated_at || '').slice(5, 10) }} 更新</span>
+        </div>
+      </div>
+      <div v-else class="mat-strip-empty">
+        还没有沉淀过资料——去学习计划点「生成学习文档」一键逐任务产出，或在资料库手写第一份
+        <el-button size="small" text type="primary" @click="$router.push('/learning/materials')">去资料库 →</el-button>
       </div>
     </div>
 
@@ -299,7 +329,7 @@ const data = ref({
   date: '', streak_days: 0, checked_in_today: false, today_minutes: 0,
   week_days: {}, todo_tasks: [], daily_tasks: [], due_reviews: [],
   due_review_count: 0, next_node: null, active_plans: 0,
-  weak_recommendations: [],
+  weak_recommendations: [], todo_total: 0, recent_materials: [], material_stats: null,
 })
 
 // ── 打卡日历条：以接口 date 为终点排 7 格 ─────────────────────
@@ -579,10 +609,35 @@ async function quitReview() {
   review.result = null
   await load()
 }
+
+// ── v7.43 方案 A2：学习资产带（与 NodeLearnView 同源形态名单） ──
+const MAT_KIND_NAMES = {
+  mindmap: '讲义+导图', lesson_plan: '教案', lecture: '结构化讲义', summary: '摘要',
+  quiz: '练习题集', video_script: '视频脚本', manual: '手写资料',
+}
+const matKindLabel = (k) => MAT_KIND_NAMES[k] || k
 </script>
 
 <style scoped>
 .today-study { padding: 20px; max-width: 1100px; }
+
+/* v7.43 A2：我的学习资产带 */
+.material-strip { margin-top: 18px; }
+.ms-sub { font-size: 12px; color: var(--text-muted); margin-left: 8px; font-weight: 400; }
+.ms-links { display: flex; gap: 2px; }
+.mat-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 10px; }
+.mat-card {
+  display: flex; flex-direction: column; gap: 4px; padding: 10px 12px; cursor: pointer;
+  border: 1px solid var(--border-color); border-radius: 10px;
+  background: var(--bg-tertiary, rgba(100, 116, 139, 0.06)); transition: all 0.2s;
+}
+.mat-card:hover { border-color: rgba(6, 182, 212, 0.45); transform: translateY(-2px); }
+.mc-kind { font-size: 11px; color: #8b5cf6; font-weight: 600; }
+.mc-title { font-size: 13px; color: var(--text-primary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mc-time { font-size: 11px; color: var(--text-muted); }
+.mat-strip-empty { font-size: 12.5px; color: var(--text-muted); display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+.todo-more-tip { font-size: 11.5px; color: var(--text-muted); text-align: center; padding: 6px 0 2px; }
+.mat-badge { margin-left: 6px; }
 
 .page-header { display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 18px; }
 .page-title { font-size: 26px; font-weight: 700; margin: 0 0 6px; color: var(--text-primary); }

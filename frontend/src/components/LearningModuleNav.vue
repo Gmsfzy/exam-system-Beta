@@ -30,6 +30,17 @@ const MODULES = [
     bg: 'linear-gradient(135deg, #6366f1 0%, #8b5cf6 100%)',
     desc: '不会规划也能开始：按学段选架构，导入即生成计划',
   },
+  // v7.43 方案 A2：资料库/知识库以前不在模块导航里，今日页无路径抵达用户已产出的资料
+  {
+    title: '学习资料库', path: '/learning/materials', icon: 'FolderOpened',
+    bg: 'linear-gradient(135deg, #8b5cf6 0%, #6366f1 100%)',
+    desc: 'AI 生成与手写的讲义/教案/导图，公开可被全站收藏',
+  },
+  {
+    title: '我的知识库', path: '/learning/my-knowledge', icon: 'Collection',
+    bg: 'linear-gradient(135deg, #10b981 0%, #06b6d4 100%)',
+    desc: '掌握度∪笔记∪资料沉淀过的知识点，按专业课程章节归位',
+  },
   {
     title: '专业路径', path: '/learning/paths', icon: 'School',
     bg: 'linear-gradient(135deg, #06b6d4 0%, #0891b2 100%)',

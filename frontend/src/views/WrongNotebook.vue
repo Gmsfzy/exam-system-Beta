@@ -79,7 +79,12 @@
         </div>
       </div>
 
-      <div v-if="rec.knowledge" class="knowledge-row">
+      <!-- v7.43 方案 A6：命中规范化知识点时给可点「去学」（落知识库 ?kp= 定位）；无映射仍保留旧文本标签 -->
+      <div v-if="rec.kps && rec.kps.length" class="knowledge-row">
+        <el-tag v-for="k in rec.kps" :key="'kp' + k.id" size="small" effect="plain" class="kp-go-tag"
+                @click="goLearnKp(k)">{{ k.name }} · 去学 →</el-tag>
+      </div>
+      <div v-else-if="rec.knowledge" class="knowledge-row">
         <el-tag v-for="k in rec.knowledge.split(',').filter(Boolean)" :key="k" size="small" type="info">{{ k.trim() }}</el-tag>
       </div>
 
@@ -286,6 +291,11 @@ function startPractice() {
   router.push('/learning/practice')
 }
 
+// v7.43 方案 A6：错题知识点直达知识库定位（资料/笔记/掌握度就地可见）
+function goLearnKp(k) {
+  router.push(`/learning/my-knowledge?kp=${k.id}`)
+}
+
 // AI 逐题归因（结果持久化到错题记录，重做前可反复回看）
 const analyzingId = ref(0)
 
@@ -396,6 +406,9 @@ onMounted(load)
 .answer-hidden-tip { color: var(--text-secondary); font-style: italic; }
 
 .knowledge-row { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 12px; }
+/* v7.43 A6：可点「去学」标签 */
+.kp-go-tag { cursor: pointer; color: #06b6d4; border-color: rgba(6, 182, 212, 0.4); }
+.kp-go-tag:hover { background: rgba(6, 182, 212, 0.08); }
 
 .ai-analysis-box {
   background: rgba(6, 182, 212, 0.06); border: 1px solid rgba(6, 182, 212, 0.25);

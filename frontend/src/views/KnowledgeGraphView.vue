@@ -92,6 +92,29 @@
           </template>
           <div v-else-if="!loadingQ" class="dq-empty">该知识点暂无关联题目</div>
         </div>
+        <!-- v7.43 方案 A5：节点弹层露出本人资产（资料/笔记），全部复用现端点，后端零改动 -->
+        <div class="detail-assets" v-loading="loadingAssets">
+          <div class="da-block" v-if="nodeMaterials.length">
+            <div class="dq-head">我的资料（{{ nodeMaterials.length }}）</div>
+            <div v-for="m in nodeMaterials.slice(0, 3)" :key="'mat' + m.id" class="da-item" @click="openNodeMaterial(m)">
+              <span class="da-kind">{{ matKindLabel(m.kind) }}</span>
+              <span class="da-title">{{ m.title }}</span>
+            </div>
+            <div v-if="nodeMaterials.length > 3" class="dq-more">等 {{ nodeMaterials.length }} 份，去资料库查看全部</div>
+          </div>
+          <div class="da-block" v-else-if="!loadingAssets">
+            <div class="dq-head">我的资料</div>
+            <div class="da-empty">
+              该知识点暂无你的资料
+              <el-button size="small" text type="primary" @click="goMaterialLib">去资料库生成 →</el-button>
+            </div>
+          </div>
+          <div class="da-block" v-if="nodeNote">
+            <div class="dq-head">我的笔记</div>
+            <p class="da-note">{{ nodeNote.content.slice(0, 120) }}{{ nodeNote.content.length > 120 ? '…' : '' }}</p>
+            <div class="da-note-meta">更新于 {{ nodeNote.updated_at || '未知' }} · 完整笔记请到知识库查看</div>
+          </div>
+        </div>
       </template>
       <template #footer>
         <el-button v-if="currentNode" type="primary" @click="practiceFromKp">针对此知识点练习</el-button>
@@ -288,11 +311,49 @@ const currentNode = ref(null)
 const nodeQuestions = ref([])
 const loadingQ = ref(false)
 
+// v7.43 方案 A5：弹层资产区 —— 复用 A1 的 materials?knowledge_point_id 与现成 kp-notes，两请求并行不阻塞题目加载
+const nodeMaterials = ref([])
+const nodeNote = ref(null)
+const loadingAssets = ref(false)
+const MAT_KIND_NAMES = {
+  mindmap: '讲义+导图', lesson_plan: '教案', lecture: '结构化讲义', summary: '摘要',
+  quiz: '练习题集', video_script: '视频脚本', manual: '手写资料',
+}
+const matKindLabel = (k) => MAT_KIND_NAMES[k] || k
+
+const loadNodeAssets = async (kpId) => {
+  loadingAssets.value = true
+  try {
+    const [matRes, noteRes] = await Promise.all([
+      request.get('/api/learning/materials', { params: { knowledge_point_id: kpId } }),
+      request.get('/api/learning/kp-notes', { params: { knowledge_point_id: kpId } }),
+    ])
+    nodeMaterials.value = matRes.data.items || []
+    nodeNote.value = noteRes.data?.content ? noteRes.data : null
+  } catch (e) {
+    nodeMaterials.value = []
+    nodeNote.value = null
+  }
+  loadingAssets.value = false
+}
+
+const openNodeMaterial = (m) => {
+  nodeDlg.value = false
+  router.push(`/learning/materials?material=${m.id}`)
+}
+const goMaterialLib = () => {
+  nodeDlg.value = false
+  router.push('/learning/materials')
+}
+
 const onNodeTap = async (n) => {
   currentNode.value = n
   nodeQuestions.value = []
+  nodeMaterials.value = []
+  nodeNote.value = null
   nodeDlg.value = true
   loadingQ.value = true
+  loadNodeAssets(n.id)
   try {
     const res = await request.get(`/api/learning/knowledge-points/${n.id}/questions`)
     nodeQuestions.value = res.data || []
@@ -638,6 +699,52 @@ onMounted(async () => {
 .dq-empty {
   font-size: 13px;
   color: var(--text-muted);
+}
+
+/* v7.43 A5：节点弹层资产区 */
+.detail-assets {
+  border-top: 1px dashed var(--border-color);
+  margin-top: 12px;
+  padding-top: 12px;
+  min-height: 32px;
+}
+.da-block + .da-block { margin-top: 10px; }
+.da-item {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+  padding: 5px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.da-item:hover { background: var(--bg-hover, rgba(6, 182, 212, 0.08)); }
+.da-kind {
+  flex-shrink: 0;
+  font-size: 12px;
+  color: #06b6d4;
+}
+.da-title {
+  font-size: 13px;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.da-empty {
+  font-size: 13px;
+  color: var(--text-muted);
+}
+.da-note {
+  font-size: 13px;
+  color: var(--text-primary);
+  margin: 0;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+.da-note-meta {
+  font-size: 12px;
+  color: var(--text-muted);
+  margin-top: 4px;
 }
 
 .edge-flow {

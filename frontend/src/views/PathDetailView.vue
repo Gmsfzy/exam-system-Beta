@@ -131,6 +131,14 @@
             </div>
             <div class="node-meta">
               <span>约 {{ n.estimated_minutes || 30 }} 分钟</span>
+              <!-- v7.43 方案 A4：节点就地露出资料数/掌握度，点资料尾巴直达节点页资料区 -->
+              <span
+                v-if="n.material_count" class="meta-link" title="查看该节点的学习资料"
+                @click.stop="goNodeMaterials(n)"
+              >📄 资料 ×{{ n.material_count }}</span>
+              <span v-if="n.mastery_shown != null" class="meta-mastery" :class="{ ok: n.mastery_shown >= 60 }">
+                掌握 {{ Math.round(n.mastery_shown) }}%
+              </span>
               <span v-if="n.progress_status === 'mastered'" class="status-mastered">已掌握</span>
               <span v-else-if="n.progress_status === 'in_progress'" class="status-doing">学习中</span>
               <span v-else-if="n.progress_status === 'skipped'" class="status-skip">已跳过</span>
@@ -141,6 +149,22 @@
             <el-button size="small" text :disabled="idx === path.nodes.length - 1" @click="moveNode(n, 1)">下移</el-button>
             <el-button size="small" text type="danger" :disabled="path.status !== 'draft'" @click="deleteNode(n)">删除</el-button>
           </div>
+        </div>
+      </div>
+
+      <!-- v7.43 方案 A7一期：路径↔计划互认——本路径 KP 命中的进行中计划任务，点击走 v7.14 计划深链 -->
+      <div v-if="path.linked_tasks && path.linked_tasks.length" class="linked-tasks panel">
+        <div class="lt-head">
+          <el-icon color="#f59e0b"><Calendar /></el-icon>
+          <span>命中本路径知识点的进行中计划任务（{{ path.linked_tasks.length }}）</span>
+        </div>
+        <div v-for="t in path.linked_tasks" :key="t.task_id" class="lt-item"
+             @click="$router.push(`/learning/plan?plan=${t.plan_id}`)">
+          <span class="lt-title">{{ t.title }}</span>
+          <span class="lt-plan">{{ t.plan_title }}</span>
+          <span class="lt-due" :class="{ over: t.overdue }">
+            {{ t.due_date ? (t.overdue ? '已逾期 · ' + t.due_date : '截止 ' + t.due_date) : '无截止日' }}
+          </span>
         </div>
       </div>
 
@@ -217,6 +241,15 @@
         <p class="text-node-content">{{ textNode?.content }}</p>
         <template #footer>
           <el-button type="primary" @click="textDlg = false">知道了</el-button>
+        </template>
+      </el-dialog>
+
+      <!-- 图谱外知识点动作弹层（v7.43 A4） -->
+      <el-dialog v-model="graphGoDlg" :title="graphTapKp?.name || '知识点'" width="380px">
+        <p style="font-size:13px;color:var(--text-muted);margin:0 0 8px">该知识点不在当前路径中，可以：</p>
+        <template #footer>
+          <el-button @click="graphGoDlg = false">留在本页</el-button>
+          <el-button type="primary" @click="goGraphPage">去知识图谱查看 →</el-button>
         </template>
       </el-dialog>
 
@@ -445,6 +478,9 @@ const goNode = (n) => {
   router.push(`/learning/node/${n.id}?path=${pathId}`)
 }
 
+// v7.43 A4：点节点资料尾巴 → 节点页学习资源区
+const goNodeMaterials = (n) => router.push(`/learning/node/${n.id}?path=${pathId}&focus=materials`)
+
 // ── 知识图谱导航（首次展开时懒加载） ──
 const showGraph = ref(false)
 const graphNodes = ref([])
@@ -472,9 +508,16 @@ const toggleGraph = async () => {
 
 const onGraphTap = (n) => {
   const pathNode = (path.value?.nodes || []).find(x => x.knowledge_point_id === n.id)
-  if (pathNode) goNode(pathNode)
-  else ElMessage.info(`「${n.name}」不在当前路径中，可前往「知识图谱」页查看`)
+  if (pathNode) { goNode(pathNode); return }
+  // v7.43 A4：不在本路径的节点不再只弹死提示——给动作弹层（方案「断链零容忍」标准）。
+  // 「加为本路径选修节点」是写行为，按方案留二期拍板，这里只做跳转不偷跑
+  graphTapKp.value = n
+  graphGoDlg.value = true
 }
+
+const graphGoDlg = ref(false)
+const graphTapKp = ref(null)
+const goGraphPage = () => { graphGoDlg.value = false; router.push('/learning/graph') }
 
 // v4.6.1 枚举收敛：难度中文名单一来源 frontend/src/utils/enums.js
 import { difficultyLabel } from '../utils/enums'
@@ -745,6 +788,42 @@ onMounted(loadPath)
 .status-mastered { color: #10b981; }
 .status-doing { color: #06b6d4; }
 .status-skip { color: #f59e0b; }
+
+/* v7.43 A7一期：路径↔计划互认区 */
+.linked-tasks {
+  margin-top: 16px;
+  padding: 14px 16px;
+  border-radius: 14px;
+}
+.lt-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+  margin-bottom: 8px;
+}
+.lt-item {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 7px 8px;
+  border-radius: 8px;
+  cursor: pointer;
+  font-size: 13px;
+}
+.lt-item:hover { background: rgba(6, 182, 212, 0.07); }
+.lt-title { color: var(--text-primary); flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lt-plan { color: var(--text-muted); font-size: 12px; }
+.lt-due { color: #06b6d4; font-size: 12px; }
+.lt-due.over { color: #ef4444; }
+
+/* v7.43 A4：节点资料/掌握度小尾巴 */
+.meta-link { color: #8b5cf6; cursor: pointer; }
+.meta-link:hover { text-decoration: underline; }
+.meta-mastery { color: #f59e0b; }
+.meta-mastery.ok { color: #10b981; }
 
 .node-ops {
   display: flex;

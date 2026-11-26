@@ -54,7 +54,11 @@
 
       <!-- 右侧：资料列表 -->
       <div class="material-panel">
-        <el-empty v-if="!loading && !materials.length" :description="emptyText" />
+        <!-- v7.43 方案 A8：空态即引导——就地给动作按钮，不让用户只看见一句死文案 -->
+        <el-empty v-if="!loading && !materials.length" :description="emptyText">
+          <el-button v-if="nav !== 'fav'" type="primary" @click="genVisible = true">✨ 用 AI 生成第一份学习文档</el-button>
+          <el-button v-if="nav === 'fav'" @click="setNav('all')">回全部资料看看</el-button>
+        </el-empty>
         <div v-for="m in materials" :key="m.id" class="mat-card" v-loading="loading">
           <div class="mat-main" @click="openView(m)">
             <div class="mat-title">
@@ -66,7 +70,12 @@
             </div>
             <div class="mat-excerpt">{{ m.excerpt || '（无正文）' }}</div>
             <div class="mat-meta">
-              <span v-if="m.knowledge_point_name" class="mat-kp">所属知识点：{{ m.knowledge_point_name }}</span>
+              <!-- v7.43 方案 A6：KP/计划归属从死文本改可点，资料→知识点→计划三向锚点闭环 -->
+              <span v-if="m.knowledge_point_name" class="mat-kp">
+                所属知识点：<a v-if="m.knowledge_point_id" class="mat-anchor" @click.stop="goKp(m)">{{ m.knowledge_point_name }} →</a>
+                <template v-else>{{ m.knowledge_point_name }}</template>
+              </span>
+              <a v-if="m.plan_id" class="mat-anchor meta-item" @click.stop="goPlan(m)">所属计划 →</a>
               <span v-if="m.subject">{{ m.subject }}</span>
               <span v-if="m.difficulty">· 难度 {{ m.difficulty }}</span>
               <span>· 👁 {{ m.views }}</span>
@@ -211,6 +220,9 @@ const auth = useAuthStore()
 const router = useRouter()
 const route = useRoute()
 const myId = auth.user?.id
+// v7.43 方案 A6：KP 名跳知识库并定位（?kp= 深链由 MyKnowledge 实现）；计划归属走 v7.14 现成深链
+const goKp = (m) => router.push(`/learning/my-knowledge?kp=${m.knowledge_point_id}`)
+const goPlan = (m) => router.push(`/learning/plan?plan=${m.plan_id}`)
 const KINDS = { video_script: '视频脚本', mindmap: '思维导图', lesson_plan: '教案', lecture: '讲解稿', summary: '总结要点', quiz: '自测题组', manual: '手写' }
 // 分栏/下拉/卡片标签的正式名字以后端 kind_groups 为准（与「生成学习文档」下拉同源），
 // 上面这张短名表只在后端没返时兜底（旧缓存/接口降级），不再自己添新名字。
@@ -494,6 +506,13 @@ async function openFromQuery() {
 .mat-excerpt { color: #606266; font-size: 13px; margin: 4px 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .mat-meta { color: #909399; font-size: 12px; display: flex; gap: 6px; flex-wrap: wrap; }
 .mat-kp { color: #6366f1; }
+/* v7.43 A6：资料卡 KP/计划可点锚 */
+.mat-anchor {
+  color: #06b6d4;
+  cursor: pointer;
+}
+.mat-anchor:hover { text-decoration: underline; }
+.meta-item { margin-left: 4px; }
 .mat-ops { flex-shrink: 0; }
 .view-head { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; flex-wrap: wrap; }
 .view-meta { color: #909399; font-size: 12px; flex: 1; }
