@@ -208,3 +208,56 @@ def test_use_framework_rejects_bad_weekly_hours(plan_ctx):
         'weekly_hours': 0,
     }, headers=_auth(token))
     assert res.status_code == 400
+
+
+# ── v7.36 只排必修 / 选修跳过 ─────────────────────────────────────
+
+def _add_item(db, tpl, title, minutes, required, order):
+    from database.models import PlanTemplateItem
+    db.session.add(PlanTemplateItem(
+        template_id=tpl.id, item_type='module', title=title,
+        content='目标与产出', required=required,
+        estimated_minutes=minutes, order_num=order,
+    ))
+    db.session.commit()
+
+
+def test_use_can_skip_optional_stages(plan_ctx):
+    c, db = plan_ctx['c'], plan_ctx['db']
+    token, _ = _register(c, 'plan-opt-user')
+    tpl = _mk_template(db, title='含选修的架构', module_count=2, minutes=600)
+    _add_item(db, tpl, '选修阶段', 600, False, 3)
+
+    # 关闭「包含选修」：排期与节点都只应有必修的两段
+    body = c.post(f'/api/learning/plan-templates/{tpl.id}/use', json={
+        'title': '只排必修', 'start_date': '2026-03-02', 'weekly_hours': 10,
+        'include_optional': False,
+    }, headers=_auth(token)).get_json()
+    assert body['nodes_count'] == 2
+    assert [s['title'] for s in body['schedule']['stages']] == ['阶段1', '阶段2']
+    assert body['schedule']['total_hours'] == 20.0
+
+    from database.models import LearningPathNode
+    nodes = LearningPathNode.query.filter_by(path_id=body['path_id']) \
+        .order_by(LearningPathNode.order_num).all()
+    assert [n.title for n in nodes] == ['阶段1', '阶段2']
+
+    # 缺省仍保持旧行为：包含选修
+    body2 = c.post(f'/api/learning/plan-templates/{tpl.id}/use', json={
+        'title': '含选修', 'start_date': '2026-03-02', 'weekly_hours': 10,
+    }, headers=_auth(token)).get_json()
+    assert body2['nodes_count'] == 3
+
+
+def test_use_rejects_all_optional_when_skipped(plan_ctx):
+    c, db = plan_ctx['c'], plan_ctx['db']
+    token, _ = _register(c, 'plan-opt-only')
+    tpl = _mk_template(db, title='纯选修架构', module_count=0)
+    _add_item(db, tpl, '选修甲', 300, False, 1)
+    _add_item(db, tpl, '选修乙', 300, False, 2)
+
+    res = c.post(f'/api/learning/plan-templates/{tpl.id}/use', json={
+        'include_optional': False,
+    }, headers=_auth(token))
+    assert res.status_code == 400
+    assert '选修' in res.get_json()['message']

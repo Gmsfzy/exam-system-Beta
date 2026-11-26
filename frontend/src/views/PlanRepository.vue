@@ -57,6 +57,9 @@
             <el-option label="系统内置" value="builtin" />
             <el-option label="我的架构" value="mine" />
           </el-select>
+          <el-button type="primary" plain class="ai-plan-btn" @click="openAiDraft">
+            <el-icon><MagicStick /></el-icon>&nbsp;AI 帮我规划
+          </el-button>
           <span class="filter-count">共 {{ shownFrameworks.length }} 套学习架构</span>
         </div>
 
@@ -75,6 +78,7 @@
                 <div v-for="(s, i) in t.stages" :key="i" class="tc-stage">
                   <span class="ts-no">{{ i + 1 }}</span>
                   <span class="ts-name">{{ s.title }}</span>
+                  <span v-if="s.required === false" class="ts-opt">选修</span>
                   <span class="ts-min">{{ fmtStageHours(s.minutes) }}</span>
                 </div>
                 <span v-if="t.stages_more" class="ts-more">还有 {{ t.stages_more }} 个阶段，点「详情」查看全部</span>
@@ -256,6 +260,7 @@
       </template>
       <template #footer>
         <el-button @click="detailDlg = false">关闭</el-button>
+        <el-button v-if="detail && !detail.is_mine" @click="forkTemplate(detail)">复制为我的架构</el-button>
         <el-button type="primary" @click="detail && askUse(detail)">使用此模板</el-button>
       </template>
     </el-drawer>
@@ -279,6 +284,14 @@
           <el-form-item label="每周投入">
             <el-input-number v-model="useWeeklyHours" :min="1" :max="80" :step="1" />
             <span class="form-inline-tip">小时 / 周，按真实可支配时间填</span>
+            <div class="hour-presets">
+              <span v-for="h in [5, 10, 15, 20]" :key="h" class="hour-chip"
+                    :class="{ active: useWeeklyHours === h }" @click="useWeeklyHours = h">{{ h }}h</span>
+            </div>
+          </el-form-item>
+          <el-form-item label="阶段范围">
+            <el-checkbox v-model="useIncludeOptional">包含选修阶段</el-checkbox>
+            <span class="form-inline-tip">关闭后只把必修阶段排进计划</span>
           </el-form-item>
         </template>
       </el-form>
@@ -296,6 +309,9 @@
           </div>
         </div>
       </div>
+      <el-alert v-if="useTooLong" type="warning" :closable="false" show-icon class="use-warn"
+                title="预计超过 52 周"
+                description="按当前每周投入，这套架构要一年以上。建议提高每周投入，或在编辑架构时合并阶段。" />
       <p class="form-hint">
         <template v-if="useTarget?.is_framework">
           学习架构只包含阶段与模块骨架，生成后会放进你的「自由学习空间」，可按自己的进度补充资料。
@@ -395,10 +411,33 @@
         <span class="ei-title">
           {{ editor.form.is_framework ? '阶段/模块（顺序即学习顺序，只写框架）' : '学习条目（顺序即学习顺序）' }}
         </span>
-        <el-button size="small" type="primary" plain @click="openItemDlg">
-          <el-icon style="margin-right: 4px"><Plus /></el-icon>
-          {{ editor.form.is_framework ? '添加阶段' : '添加条目' }}
-        </el-button>
+        <div class="ei-tools">
+          <span class="ei-sum">
+            合计 {{ formatMinutes(editorTotalMinutes) }}
+            <template v-if="editor.form.target_hours"> · 目标 {{ editor.form.target_hours }} 小时</template>
+          </span>
+          <el-button size="small" plain @click="openAiItems">
+            <el-icon style="margin-right: 4px"><MagicStick /></el-icon>
+            AI 生成{{ editor.form.is_framework ? '阶段' : '条目' }}
+          </el-button>
+          <el-dropdown v-if="editor.form.is_framework" trigger="click" @command="insertStagePreset">
+            <el-button size="small" plain>常用阶段 ▾</el-button>
+            <template #dropdown>
+              <el-dropdown-menu>
+                <el-dropdown-item v-for="p in STAGE_PRESETS" :key="p.key" :command="p.key">
+                  {{ p.label }} · {{ formatMinutes(p.minutes) }}
+                </el-dropdown-item>
+              </el-dropdown-menu>
+            </template>
+          </el-dropdown>
+          <el-button v-if="editor.form.is_framework" size="small" @click="distributeTargetHours">
+            按目标学时分配
+          </el-button>
+          <el-button size="small" type="primary" plain @click="openItemDlg">
+            <el-icon style="margin-right: 4px"><Plus /></el-icon>
+            {{ editor.form.is_framework ? '添加阶段' : '添加条目' }}
+          </el-button>
+        </div>
       </div>
       <el-empty v-if="!editor.items.length"
         :description="editor.form.is_framework ? '还没有阶段，先添加一个阶段（只写目标与产出）' : '还没有条目，先添加课程/章节/外链/富文本/附件'"
@@ -413,6 +452,7 @@
           <div class="ei-ops">
             <el-button size="small" text :disabled="i === 0" @click="moveItem(i, -1)">上移</el-button>
             <el-button size="small" text :disabled="i === editor.items.length - 1" @click="moveItem(i, 1)">下移</el-button>
+            <el-button size="small" text @click="duplicateItem(i)">复制</el-button>
             <el-button size="small" text type="danger" @click="editor.items.splice(i, 1)">删除</el-button>
           </div>
         </div>
@@ -420,7 +460,139 @@
 
       <template #footer>
         <el-button @click="editor.visible = false">取消</el-button>
+        <el-button v-if="editor.form.is_framework && editor.items.length" :loading="reviewing"
+                   @click="aiReview">AI 体检</el-button>
         <el-button type="primary" :loading="editor.saving" @click="saveTemplate">保存模板</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- ── AI 生成模板条目（架构/素材通用）───────────────────── -->
+    <el-dialog v-model="aiItemsDlg" :title="editor.form.is_framework ? 'AI 生成阶段' : 'AI 生成学习条目'"
+               width="520px" append-to-body>
+      <el-alert type="info" :closable="false" show-icon class="ai-alert"
+                title="AI 只给结构（标题 / 学习要点 / 时长），不会编造课程、网址或文件；确认后才会写入编辑器。" />
+      <el-form label-width="90px" class="ai-form">
+        <el-form-item label="主题/目标">
+          <el-input v-model="aiItemForm.goal" type="textarea" :rows="2" maxlength="300"
+                    placeholder="可补充考试时间、薄弱模块、使用场景；留空则按模板标题生成" />
+        </el-form-item>
+        <el-form-item label="生成数量">
+          <el-input-number v-model="aiItemForm.count" :min="3" :max="10" />
+          <span class="form-inline-tip">条</span>
+        </el-form-item>
+        <el-form-item label="每周投入">
+          <el-input-number v-model="aiItemForm.weeklyHours" :min="1" :max="60" />
+          <span class="form-inline-tip">小时 / 周，用于估时长</span>
+        </el-form-item>
+        <el-form-item label="写入方式">
+          <el-checkbox v-model="aiItemForm.replace" :disabled="!editor.items.length">覆盖现有条目</el-checkbox>
+          <span class="form-inline-tip">不勾选则追加到末尾</span>
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="aiItemsDlg = false">取消</el-button>
+        <el-button type="primary" :loading="aiItemsLoading" @click="generateAiItems">
+          生成并写入
+        </el-button>
+      </template>
+    </el-dialog>
+
+    <!-- ── AI 生成学习架构 ─────────────────────────────────── -->
+    <el-dialog v-model="aiDlg" title="AI 帮我规划学习架构" width="580px" append-to-body>
+      <el-alert type="info" :closable="false" show-icon class="ai-alert"
+                title="AI 只生成阶段骨架（目标 / 产出 / 时长），不写具体知识点；生成后先放进编辑器，确认再保存。" />
+      <el-form :model="aiForm" label-width="90px" class="ai-form">
+        <el-form-item label="学段分类">
+          <el-select v-model="aiForm.category" style="width: 100%" @change="loadAiSubjects">
+            <el-option v-for="c in categories" :key="c.key" :label="c.label" :value="c.key" />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="学科/主题" required>
+          <div class="subject-pick">
+            <el-select v-model="aiForm.subjectId" placeholder="选已有学科" clearable filterable
+                       style="flex: 1" @change="onAiSubjectPick">
+              <el-option v-for="s in aiSubjects" :key="s.id" :label="s.name" :value="s.id" />
+            </el-select>
+            <el-input v-model="aiForm.subject" placeholder="或直接输入，如 考研数学" maxlength="60"
+                      style="flex: 1" @input="aiForm.subjectId = null" />
+          </div>
+        </el-form-item>
+        <el-form-item label="当前基础">
+          <el-select v-model="aiForm.level" style="width: 100%">
+            <el-option label="零基础 / 刚入门" value="零基础" />
+            <el-option label="学过一遍，基础一般" value="学过一遍" />
+            <el-option label="有基础，需要强化冲刺" value="有基础待强化" />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="学习目标">
+          <el-input v-model="aiForm.goal" type="textarea" :rows="2" maxlength="300" show-word-limit
+                    placeholder="如：3 个月后通过期末考试，目标 85 分" />
+        </el-form-item>
+        <el-form-item label="计划周期">
+          <el-input-number v-model="aiForm.weeks" :min="1" :max="104" :step="1" />
+          <span class="form-inline-tip">周</span>
+          <span class="hour-presets ai-ticks">
+            <span v-for="w in [4, 8, 12, 16]" :key="w" class="hour-chip"
+                  :class="{ active: aiForm.weeks === w }" @click="aiForm.weeks = w">{{ w }}周</span>
+          </span>
+        </el-form-item>
+        <el-form-item label="每周投入">
+          <el-input-number v-model="aiForm.weeklyHours" :min="1" :max="60" :step="1" />
+          <span class="form-inline-tip">小时 / 周</span>
+          <span class="hour-presets ai-ticks">
+            <span v-for="h in [5, 10, 15, 20]" :key="h" class="hour-chip"
+                  :class="{ active: aiForm.weeklyHours === h }" @click="aiForm.weeklyHours = h">{{ h }}h</span>
+          </span>
+        </el-form-item>
+        <el-form-item label="补充要求">
+          <el-input v-model="aiForm.extra" type="textarea" :rows="2" maxlength="200"
+                    placeholder="如：只有周末能多学 2 小时；不想刷太多题；需要包含实验" />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="aiDlg = false">取消</el-button>
+        <el-button type="primary" :loading="aiDrafting" @click="generateAiDraft">
+          <el-icon><MagicStick /></el-icon>&nbsp;生成架构草稿
+        </el-button>
+      </template>
+    </el-dialog>
+
+    <!-- ── AI 学习架构体检 ─────────────────────────────────── -->
+    <el-dialog v-model="reviewDlg" title="AI 学习架构体检" width="560px" append-to-body>
+      <div class="rv-config">
+        <span>每周可投入</span>
+        <el-input-number v-model="reviewWeeklyHours" :min="1" :max="80" size="small" style="width: 110px" />
+        <span>小时</span>
+        <el-button size="small" type="primary" plain :loading="reviewing" @click="runAiReview">
+          重新体检
+        </el-button>
+      </div>
+      <div v-loading="reviewing" class="rv-body">
+        <template v-if="review">
+          <div class="rv-head">
+            <el-progress type="dashboard" :percentage="review.score" :width="92"
+                         :color="review.score >= 80 ? '#06b6d4' : '#f59e0b'" />
+            <div class="rv-sum">
+              <p>{{ review.summary || '已完成检查' }}</p>
+              <el-tag v-if="reviewSource === 'rule'" size="small" type="info" effect="plain">
+                AI 暂不可用 · 规则检查
+              </el-tag>
+            </div>
+          </div>
+          <div v-if="review.suggestions?.length" class="rv-list">
+            <div v-for="(s, i) in review.suggestions" :key="i" class="rv-item" :class="'lv-' + s.level">
+              <span class="rv-dot"></span><span>{{ s.text }}</span>
+            </div>
+          </div>
+          <div v-if="review.risks?.length" class="rv-risks">
+            <h4>风险提示</h4>
+            <p v-for="(r, i) in review.risks" :key="i">• {{ r }}</p>
+          </div>
+        </template>
+        <p v-else-if="!reviewing" class="rv-empty">暂无检查结果</p>
+      </div>
+      <template #footer>
+        <el-button @click="reviewDlg = false">关闭</el-button>
       </template>
     </el-dialog>
 
@@ -515,7 +687,7 @@
 import { ref, reactive, computed, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { Plus, Search } from '@element-plus/icons-vue'
+import { Plus, Search, MagicStick } from '@element-plus/icons-vue'
 import request from '../utils/request'
 
 const router = useRouter()
@@ -766,6 +938,7 @@ const useMajorId = ref(null)
 const useTitle = ref('')
 const useStartDate = ref('')
 const useWeeklyHours = ref(10)
+const useIncludeOptional = ref(true)
 const useDetail = ref(null)
 const using = ref(false)
 
@@ -818,8 +991,13 @@ function buildSchedule(items, startStr, weeklyHours) {
 const usePreview = computed(() => {
   const d = useDetail.value
   if (!d || !d.is_framework || !(d.items || []).length) return null
-  return buildSchedule(d.items, useStartDate.value, useWeeklyHours.value)
+  // 与后端 use_items 同口径：关闭「包含选修」时只排必修，预览才对得上生成结果
+  const items = d.items.filter(it => useIncludeOptional.value || it.required)
+  if (!items.length) return null
+  return buildSchedule(items, useStartDate.value, useWeeklyHours.value)
 })
+
+const useTooLong = computed(() => !!usePreview.value && usePreview.value.weeks > 52)
 
 const askUse = async (t) => {
   useTarget.value = t
@@ -827,6 +1005,7 @@ const askUse = async (t) => {
   useTitle.value = ''
   useStartDate.value = todayStr()
   useWeeklyHours.value = 10
+  useIncludeOptional.value = true
   useDetail.value = null
   useDlg.value = true
   if (!t.is_framework) return
@@ -854,6 +1033,7 @@ const doUse = async () => {
     if (useTarget.value.is_framework) {
       payload.start_date = useStartDate.value || undefined
       payload.weekly_hours = useWeeklyHours.value || undefined
+      payload.include_optional = !!useIncludeOptional.value
     }
     const res = await request.post(`/api/learning/plan-templates/${useTarget.value.id}/use`, payload)
     ElMessage.success(res.data.message || '已生成学习计划')
@@ -869,6 +1049,7 @@ const forkTemplate = async (t) => {
   try {
     const res = await request.post(`/api/learning/plan-templates/${t.id}/fork`)
     ElMessage.success(res.data.message || '已复制为我的架构')
+    detailDlg.value = false
     await loadFrameworks()
     if (res.data.template) openEdit(res.data.template)
   } catch (e) { /* 拦截器已提示 */ }
@@ -911,6 +1092,164 @@ const createFrameworkForCurrent = () => {
     subject_id: activeSubjectId.value || null,
     is_framework: true,
   })
+}
+
+// ── v7.37 AI 规划与体检 ─────────────────────────────────
+const aiDlg = ref(false)
+const aiDrafting = ref(false)
+const aiSubjects = ref([])
+const aiForm = reactive({
+  category: 'university', subjectId: null, subject: '', level: '学过一遍',
+  goal: '', weeks: 8, weeklyHours: 10, extra: '',
+})
+const aiItemsDlg = ref(false)
+const aiItemsLoading = ref(false)
+const aiItemForm = reactive({ goal: '', count: 6, weeklyHours: 10, replace: false })
+const reviewDlg = ref(false)
+const reviewing = ref(false)
+const review = ref(null)
+const reviewSource = ref('')
+const reviewWeeklyHours = ref(10)
+
+const loadAiSubjects = async (category) => {
+  aiForm.subjectId = null
+  if (!category) { aiSubjects.value = []; return }
+  try {
+    const res = await request.get('/api/learning/plan-templates/subjects', { params: { category } })
+    aiSubjects.value = res.data || []
+  } catch (e) { aiSubjects.value = [] }
+}
+
+const onAiSubjectPick = (id) => {
+  const s = aiSubjects.value.find(x => x.id === id)
+  if (s) aiForm.subject = s.name
+}
+
+const openAiDraft = async () => {
+  aiForm.category = activeCategory.value
+  aiForm.level = '学过一遍'
+  aiForm.goal = ''
+  aiForm.weeks = 8
+  aiForm.weeklyHours = activeCategory.value === 'primary' ? 4 : 10
+  aiForm.extra = ''
+  const current = subjects.value.find(s => s.id === activeSubjectId.value)
+  aiForm.subject = current ? current.name : ''
+  aiDlg.value = true
+  await loadAiSubjects(aiForm.category)
+  aiForm.subjectId = current ? current.id : null
+}
+
+const generateAiDraft = async () => {
+  const subject = (aiForm.subject || '').trim()
+  if (!subject) { ElMessage.warning('请填写学科或学习主题'); return }
+  aiDrafting.value = true
+  try {
+    const res = await request.post('/api/learning/plan-templates/ai-draft', {
+      category: aiForm.category,
+      subject,
+      level: aiForm.level,
+      goal: aiForm.goal,
+      weeks: aiForm.weeks,
+      weekly_hours: aiForm.weeklyHours,
+      extra: aiForm.extra,
+    })
+    const draft = res.data.draft || {}
+    // 只回填到编辑器，不直接保存：阶段名/时长/顺序都要用户过目
+    openCreate({
+      category: aiForm.category,
+      subject_id: aiForm.subjectId || null,
+      is_framework: true,
+      items: (draft.stages || []).map(s => ({
+        item_type: 'module',
+        title: s.title,
+        content: s.content,
+        estimated_minutes: s.estimated_minutes,
+        required: s.required !== false,
+      })),
+    })
+    editor.form.title = draft.title || ''
+    editor.form.description = draft.description || ''
+    editor.form.target_hours = draft.target_hours || null
+    aiDlg.value = false
+    ElMessage.success(res.data.message || '已生成架构草稿，请确认后保存')
+  } catch (e) { /* 拦截器已提示 */ }
+  aiDrafting.value = false
+}
+
+const aiReview = () => {
+  reviewWeeklyHours.value = aiForm.weeklyHours || 10
+  reviewDlg.value = true
+  runAiReview()
+}
+
+const runAiReview = async () => {
+  if (!editor.items.length) return
+  reviewing.value = true
+  review.value = null
+  reviewSource.value = ''
+  try {
+    const res = await request.post('/api/learning/plan-templates/ai-review', {
+      subject: editor.form.title || '未命名学习架构',
+      weekly_hours: reviewWeeklyHours.value || undefined,
+      stages: editor.items.map(it => ({
+        title: it.title || it.url || it.file_name || '未命名阶段',
+        content: it.content || '',
+        estimated_minutes: it.estimated_minutes || 60,
+        required: it.required !== false,
+      })),
+    })
+    review.value = res.data.review
+    reviewSource.value = res.data.source
+    if (res.data.source === 'rule') ElMessage.info('AI 暂不可用，已用规则检查')
+  } catch (e) { /* 拦截器已提示 */ }
+  reviewing.value = false
+}
+
+const openAiItems = () => {
+  aiItemForm.goal = ''
+  aiItemForm.count = editor.form.is_framework ? 5 : 6
+  aiItemForm.weeklyHours = 10
+  aiItemForm.replace = false
+  aiItemsDlg.value = true
+}
+
+const generateAiItems = async () => {
+  const title = (editor.form.title || '').trim()
+  const goal = (aiItemForm.goal || '').trim()
+  if (!title && !goal) {
+    ElMessage.warning('先填写模板标题，或在「主题/目标」里说明要学什么')
+    return
+  }
+  aiItemsLoading.value = true
+  try {
+    const res = await request.post('/api/learning/plan-templates/ai-items', {
+      title,
+      subject: title || goal,
+      description: [editor.form.description, goal].filter(Boolean).join('\n'),
+      is_framework: editor.form.is_framework,
+      count: aiItemForm.count,
+      weekly_hours: aiItemForm.weeklyHours,
+    })
+    const mapped = (res.data.items || []).map(it => ({
+      item_type: 'module',
+      title: it.title || '',
+      course_id: null, chapter_id: null, knowledge_point_id: null,
+      url: '', content: it.content || '',
+      file_name: null, file_size: null,
+      required: it.required !== false,
+      estimated_minutes: it.estimated_minutes || 60,
+    }))
+    if (!mapped.length) { ElMessage.warning('AI 没有返回可用条目，请稍后重试'); return }
+    if (aiItemForm.replace && editor.items.length) editor.items = mapped
+    else editor.items.push(...mapped)
+    if (editor.form.is_framework && !editor.form.target_hours) {
+      const mins = mapped.reduce((s, it) => s + (Number(it.estimated_minutes) || 0), 0)
+      editor.form.target_hours = Math.max(1, Math.round(mins / 60))
+    }
+    aiItemsDlg.value = false
+    ElMessage.success(res.data.message || '已生成条目，确认后保存模板')
+  } catch (e) { /* 拦截器已提示 */ }
+  aiItemsLoading.value = false
 }
 
 const onEditorCategoryChange = (category) => {
@@ -1015,6 +1354,68 @@ const moveItem = (idx, delta) => {
   const list = editor.items
   const [it] = list.splice(idx, 1)
   list.splice(target, 0, it)
+}
+
+const duplicateItem = (idx) => {
+  const src = editor.items[idx]
+  if (!src) return
+  editor.items.splice(idx + 1, 0, {
+    ...src,
+    title: src.title ? `${src.title}（副本）` : '',
+  })
+}
+
+// ── v7.36 规划辅助：常用阶段 + 按目标学时分配 ─────────────
+// 目标画像很明确：「很多人不知道怎么规划」。给的是阶段骨架的起手式，不是知识点，
+// 标题与说明都只写目标/产出；插入后仍可逐条改名与调时长，不锁死。
+const STAGE_PRESETS = [
+  { key: 'base', label: '基础梳理', minutes: 900,
+    title: '基础梳理', content: '目标：完成一轮通读，建立知识地图。\n产出：章节框架笔记、术语表。' },
+  { key: 'drill', label: '强化训练', minutes: 900,
+    title: '强化训练', content: '目标：分专题刷题，暴露薄弱环节。\n产出：错题清单、解题模板。' },
+  { key: 'exam', label: '真题冲刺', minutes: 600,
+    title: '真题冲刺', content: '目标：按考试节奏做真题，训练时间分配。\n产出：真题得分记录与复盘。' },
+  { key: 'review', label: '查漏补缺', minutes: 480,
+    title: '查漏补缺', content: '目标：回炉高频错题与易忘点。\n产出：个人易错点清单。' },
+  { key: 'summary', label: '复盘总结', minutes: 300,
+    title: '复盘总结', content: '目标：回顾阶段目标完成度，沉淀可复用方法。\n产出：阶段复盘笔记。' },
+]
+
+const insertStagePreset = (key) => {
+  const p = STAGE_PRESETS.find(x => x.key === key)
+  if (!p) return
+  editor.items.push({
+    item_type: 'module',
+    title: `第${editor.items.length + 1}阶段 · ${p.title}`,
+    content: p.content,
+    required: true,
+    estimated_minutes: p.minutes,
+    url: '',
+    file_name: null, file_size: null,
+    course_id: null, chapter_id: null, knowledge_point_id: null,
+  })
+}
+
+const editorTotalMinutes = computed(() =>
+  editor.items.reduce((s, it) => s + (Number(it.estimated_minutes) || 0), 0))
+
+const distributeTargetHours = () => {
+  const targetHours = Number(editor.form.target_hours) || 0
+  if (!targetHours) { ElMessage.warning('先在表单里填写「目标学时」'); return }
+  if (!editor.items.length) { ElMessage.warning('还没有阶段可以分配'); return }
+  const target = targetHours * 60
+  // 按现有分钟占比分配，最后一段吃差值；每段至少 15 分钟，避免出现 0 分钟阶段
+  const weights = editor.items.map(it => Number(it.estimated_minutes) || 0)
+  const sum = weights.reduce((a, b) => a + b, 0)
+  let allocated = 0
+  editor.items.forEach((it, i) => {
+    const share = sum > 0 ? weights[i] / sum : 1 / editor.items.length
+    const raw = i === editor.items.length - 1 ? target - allocated : Math.round((target * share) / 5) * 5
+    const v = Math.max(15, raw)
+    it.estimated_minutes = v
+    allocated += v
+  })
+  ElMessage.success('已按目标学时重新分配各阶段时长')
 }
 
 // ── 添加条目 ────────────────────────────────────────────
@@ -1801,10 +2202,177 @@ onMounted(() => {
   gap: 0;
 }
 
+/* v7.36 规划辅助 */
+.ei-tools {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.ei-sum {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.ts-opt {
+  flex-shrink: 0;
+  font-size: 10px;
+  color: #b45309;
+  background: rgba(245, 158, 11, 0.14);
+  border-radius: 4px;
+  padding: 0 4px;
+}
+
+.hour-presets {
+  display: flex;
+  gap: 6px;
+  margin-left: 12px;
+}
+
+.hour-chip {
+  font-size: 12px;
+  padding: 1px 9px;
+  border: 1px solid var(--border-color);
+  border-radius: 999px;
+  color: var(--text-muted);
+  cursor: pointer;
+  line-height: 20px;
+}
+
+.hour-chip:hover {
+  border-color: #06b6d4;
+  color: #0891b2;
+}
+
+.hour-chip.active {
+  border-color: #06b6d4;
+  background: rgba(6, 182, 212, 0.12);
+  color: #0e7490;
+  font-weight: 600;
+}
+
+.use-warn {
+  margin-top: 10px;
+}
+
 .form-hint {
   font-size: 12px;
   color: var(--text-muted);
   line-height: 1.6;
+}
+
+/* v7.37 AI 规划与体检 */
+.ai-plan-btn {
+  margin-left: auto;
+}
+
+.ai-alert {
+  margin-bottom: 14px;
+}
+
+.ai-form .el-form-item {
+  margin-bottom: 14px;
+}
+
+.ai-ticks {
+  margin-left: 10px;
+}
+
+.rv-body {
+  min-height: 120px;
+}
+
+.rv-config {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text-muted);
+  margin-bottom: 12px;
+}
+
+.rv-head {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  margin-bottom: 12px;
+}
+
+.rv-sum {
+  flex: 1;
+  font-size: 13px;
+  color: var(--text-primary);
+}
+
+.rv-sum p {
+  margin: 0 0 6px;
+  line-height: 1.6;
+}
+
+.rv-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 10px 0;
+}
+
+.rv-item {
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+  padding: 8px 10px;
+  border-radius: 8px;
+  font-size: 13px;
+  line-height: 1.6;
+  background: rgba(148, 163, 184, 0.09);
+  color: var(--text-primary);
+}
+
+.rv-item .rv-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  margin-top: 7px;
+  flex-shrink: 0;
+  background: #06b6d4;
+}
+
+.rv-item.lv-warn {
+  background: rgba(245, 158, 11, 0.1);
+}
+
+.rv-item.lv-warn .rv-dot {
+  background: #f59e0b;
+}
+
+.rv-item.lv-ok {
+  background: rgba(16, 185, 129, 0.1);
+}
+
+.rv-item.lv-ok .rv-dot {
+  background: #10b981;
+}
+
+.rv-risks h4 {
+  margin: 12px 0 6px;
+  font-size: 13px;
+  color: var(--text-primary);
+}
+
+.rv-risks p {
+  margin: 0 0 4px;
+  font-size: 12px;
+  color: #b45309;
+  line-height: 1.6;
+}
+
+.rv-empty {
+  text-align: center;
+  color: var(--text-muted);
+  font-size: 13px;
+  padding: 20px 0;
 }
 
 @media (max-width: 640px) {

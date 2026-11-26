@@ -3212,6 +3212,189 @@ def _framework_schedule(items, start, weekly_hours):
     }
 
 
+@api_learning_bp.route('/learning/plan-templates/ai-draft', methods=['POST'])
+@limiter.limit(RateLimitConfig.AI_GENERATE)
+def api_plan_template_ai_draft():
+    """AI 生成学习架构草稿：只回阶段骨架，前端放进编辑器预览后再保存。
+
+    刻意不直接落库：AI 给的是起手式，用户必须能改名/调时长/删阶段再决定是否保存，
+    否则一次不满意的调用会凭空多出一套模板，还要手工删。
+    """
+    user, err = _require_login()
+    if err:
+        return err
+    data = request.get_json(silent=True) or {}
+    subject = str(data.get('subject') or '').strip()[:60]
+    if not subject:
+        return jsonify({'message': '请填写学科或学习主题'}), 400
+    category = _normalize_category(data.get('category'))
+    level = str(data.get('level') or '').strip()[:40]
+    goal = str(data.get('goal') or '').strip()[:500]
+    extra = str(data.get('extra') or '').strip()[:300]
+    try:
+        weeks = 8 if data.get('weeks') in (None, '') else int(data.get('weeks'))
+        weekly_hours = 10 if data.get('weekly_hours') in (None, '') else int(data.get('weekly_hours'))
+    except (TypeError, ValueError):
+        return jsonify({'message': '周期与每周投入必须是整数'}), 400
+    if not (1 <= weeks <= 104) or not (1 <= weekly_hours <= 60):
+        return jsonify({'message': '周期需在 1-104 周、每周投入需在 1-60 小时之间'}), 400
+
+    allowed, _quota = check_ai_quota(user)
+    if not allowed:
+        return jsonify({'message': '今日 AI 额度已用完，请明天再来或咨询教师调整配额'}), 429
+
+    t0 = time.perf_counter()
+    try:
+        from ai_service.services import ai_draft_framework
+        draft, source = ai_draft_framework(
+            db.session, subject=subject,
+            category_label=PlanCategoryEnum.label(category),
+            level=level, weeks=weeks, weekly_hours=weekly_hours,
+            goal=goal, extra=extra,
+        )
+    except ValueError as e:
+        return jsonify({'message': str(e)}), 400
+    except Exception:
+        logger.exception('AI 生成学习架构失败')
+        log_ai_usage(user.id, 'plan_draft', 'fail', (time.perf_counter() - t0) * 1000)
+        db.session.commit()
+        return jsonify({'message': 'AI 服务暂不可用，请稍后重试'}), 500
+
+    if source == 'ai':
+        charge_ai_quota(user)
+        log_ai_usage(user.id, 'plan_draft', 'success', (time.perf_counter() - t0) * 1000)
+    else:
+        # 降级不扣额度：用户拿到的是内置骨架，不应为没发生的 AI 调用买单
+        log_ai_usage(user.id, 'plan_draft', 'degraded', (time.perf_counter() - t0) * 1000)
+    db.session.commit()
+    return jsonify({
+        'draft': draft, 'source': source,
+        'message': 'AI 已生成阶段骨架，已放入编辑器，请按需调整后保存'
+        if source == 'ai' else 'AI 暂不可用，已用内置骨架生成，可自行调整后保存',
+    })
+
+
+@api_learning_bp.route('/learning/plan-templates/ai-items', methods=['POST'])
+@limiter.limit(RateLimitConfig.AI_GENERATE)
+def api_plan_template_ai_items():
+    """新建/编辑模板时 AI 生成条目：架构给阶段骨架，素材模板给学习条目。
+
+    只返回条目，不落库也不改当前模板；前端决定追加还是覆盖，用户保存才生效。
+    """
+    user, err = _require_login()
+    if err:
+        return err
+    data = request.get_json(silent=True) or {}
+    title = str(data.get('title') or '').strip()[:100]
+    subject = str(data.get('subject') or title).strip()[:80]
+    if not subject:
+        return jsonify({'message': '请先填写模板标题或学习主题'}), 400
+    description = str(data.get('description') or '').strip()[:500]
+    is_framework = bool(data.get('is_framework'))
+    try:
+        count = 6 if data.get('count') in (None, '') else int(data.get('count'))
+        weekly_hours = 10 if data.get('weekly_hours') in (None, '') else int(data.get('weekly_hours'))
+    except (TypeError, ValueError):
+        return jsonify({'message': '条目数量与每周投入必须是整数'}), 400
+    if not (3 <= count <= 10):
+        return jsonify({'message': '生成条目数量需在 3-10 之间'}), 400
+    if not (1 <= weekly_hours <= 60):
+        return jsonify({'message': '每周投入需在 1-60 小时之间'}), 400
+
+    allowed, _quota = check_ai_quota(user)
+    if not allowed:
+        return jsonify({'message': '今日 AI 额度已用完，请明天再来或咨询教师调整配额'}), 429
+
+    t0 = time.perf_counter()
+    try:
+        from ai_service.services import ai_draft_template_items
+        payload, source = ai_draft_template_items(
+            db.session, subject=subject, title=title, description=description,
+            is_framework=is_framework, count=count, weekly_hours=weekly_hours,
+        )
+    except ValueError as e:
+        return jsonify({'message': str(e)}), 400
+    except Exception:
+        logger.exception('AI 生成模板条目失败')
+        log_ai_usage(user.id, 'plan_items', 'fail', (time.perf_counter() - t0) * 1000)
+        db.session.commit()
+        return jsonify({'message': 'AI 服务暂不可用，请稍后重试'}), 500
+
+    if source == 'ai':
+        charge_ai_quota(user)
+        log_ai_usage(user.id, 'plan_items', 'success', (time.perf_counter() - t0) * 1000)
+    else:
+        log_ai_usage(user.id, 'plan_items', 'degraded', (time.perf_counter() - t0) * 1000)
+    db.session.commit()
+    return jsonify({
+        'items': payload.get('items') or [], 'source': source,
+        'message': 'AI 已生成条目，确认后保存模板'
+        if source == 'ai' else 'AI 暂不可用，已用内置条目骨架，可自行调整',
+    })
+
+
+@api_learning_bp.route('/learning/plan-templates/ai-review', methods=['POST'])
+@limiter.limit(RateLimitConfig.AI_GENERATE)
+def api_plan_template_ai_review():
+    """AI 体检学习架构：检查阶段递进、时间可行性与练习/复盘缺口。"""
+    user, err = _require_login()
+    if err:
+        return err
+    data = request.get_json(silent=True) or {}
+    subject = str(data.get('subject') or '').strip()[:60]
+    weekly_hours = data.get('weekly_hours')
+    if weekly_hours not in (None, ''):
+        try:
+            weekly_hours = int(weekly_hours)
+        except (TypeError, ValueError):
+            return jsonify({'message': '每周投入必须是整数'}), 400
+        if not (1 <= weekly_hours <= 80):
+            return jsonify({'message': '每周投入需在 1-80 小时之间'}), 400
+    else:
+        weekly_hours = None
+
+    stages = data.get('stages')
+    tid = data.get('template_id')
+    if tid:
+        tpl = db.session.get(PlanTemplate, tid)
+        if not tpl or (tpl.visibility != 'public' and tpl.owner_id != user.id):
+            return jsonify({'message': '模板不存在'}), 404
+        stages = [{
+            'title': _tpl_item_title(i), 'content': i.content or '',
+            'estimated_minutes': i.estimated_minutes or 60,
+            'required': bool(i.required),
+        } for i in tpl.items]
+        if not subject:
+            subject = (tpl.subject.name if tpl.subject else tpl.title)
+    if not isinstance(stages, list) or not stages:
+        return jsonify({'message': '没有可检查的阶段'}), 400
+
+    allowed, _quota = check_ai_quota(user)
+    if not allowed:
+        return jsonify({'message': '今日 AI 额度已用完，请明天再来或咨询教师调整配额'}), 429
+
+    t0 = time.perf_counter()
+    try:
+        from ai_service.services import ai_review_framework
+        review, source = ai_review_framework(
+            db.session, subject=subject, stages=stages, weekly_hours=weekly_hours)
+    except ValueError as e:
+        return jsonify({'message': str(e)}), 400
+    except Exception:
+        logger.exception('AI 学习架构体检失败')
+        log_ai_usage(user.id, 'plan_review', 'fail', (time.perf_counter() - t0) * 1000)
+        db.session.commit()
+        return jsonify({'message': 'AI 服务暂不可用，请稍后重试'}), 500
+
+    if source == 'ai':
+        charge_ai_quota(user)
+        log_ai_usage(user.id, 'plan_review', 'success', (time.perf_counter() - t0) * 1000)
+    else:
+        log_ai_usage(user.id, 'plan_review', 'degraded', (time.perf_counter() - t0) * 1000)
+    db.session.commit()
+    return jsonify({'review': review, 'source': source})
+
+
 @api_learning_bp.route('/learning/plan-templates/<int:tid>/use', methods=['POST'])
 @limiter.limit(RateLimitConfig.DATA_WRITE)
 def api_plan_template_use(tid):
@@ -3262,9 +3445,16 @@ def api_plan_template_use(tid):
             start_date = _parse_plan_date(data.get('start_date'))
         except (TypeError, ValueError):
             return jsonify({'message': '开始日期格式应为 YYYY-MM-DD'}), 400
+    # v7.36 生成向导可只排必修：选修阶段仍属架构骨架，但不必强制进入个人计划；
+    # 排期与节点必须用同一份 use_items，否则预览周数和实际节点会对不上。
+    include_optional = data.get('include_optional')
+    include_optional = True if include_optional is None else bool(include_optional)
+    use_items = [it for it in tpl.items if include_optional or it.required]
+    if not use_items:
+        return jsonify({'message': '该架构只有选修阶段，请选择“包含选修”或先补充必修阶段'}), 400
     schedule = None
     if tpl.is_framework and weekly_hours:
-        schedule = _framework_schedule(tpl.items, start_date or local_today(), weekly_hours)
+        schedule = _framework_schedule(use_items, start_date or local_today(), weekly_hours)
 
     title = (data.get('title') or '').strip() or tpl.title
     # 同专业下标题+版本唯一：撞名时追加时间戳，不覆盖已有路径
@@ -3295,7 +3485,7 @@ def api_plan_template_use(tid):
     db.session.flush()
 
     node_ids = []
-    for idx, it in enumerate(tpl.items, start=1):
+    for idx, it in enumerate(use_items, start=1):
         node = LearningPathNode(
             path_id=path.id, node_type=it.item_type,
             knowledge_point_id=it.knowledge_point_id,

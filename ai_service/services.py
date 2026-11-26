@@ -800,3 +800,295 @@ def ai_generate_insight_draft(session, facts: str, focus: str = None):
     except Exception as e:
         logger.warning(f'ai_generate_insight_draft degraded: {e}')
     return _degraded_insight(facts), True
+
+
+# ── v7.37 学习架构 AI 规划 / 体检 ─────────────────────────────────
+# 规划仓库面向「不知道怎么规划」的人：AI 只产出阶段骨架（目标/产出/时长），
+# 不写具体知识点讲义；所有结果都先回填编辑器让人改，绝不直接落库。
+
+_FRAMEWORK_STAGE_HINT = (
+    '阶段说明只写「目标 / 重点 / 产出 / 检查点」，禁止写具体知识点讲解或题目正文；'
+)
+
+
+def _clamp_minutes(value, default=600):
+    try:
+        v = int(value)
+    except (TypeError, ValueError):
+        return default
+    return max(30, min(6000, v))
+
+
+def _normalize_stage_list(raw, fallback_minutes=600):
+    out = []
+    if not isinstance(raw, list):
+        return out
+    for item in raw[:10]:
+        if isinstance(item, str):
+            title = item.strip()
+            content = ''
+            minutes = fallback_minutes
+            required = True
+        elif isinstance(item, dict):
+            title = str(item.get('title') or '').strip()
+            content = str(item.get('content') or '').strip()
+            minutes = _clamp_minutes(item.get('estimated_minutes'), fallback_minutes)
+            required = item.get('required') is not False
+        else:
+            continue
+        title = title[:200]
+        if not title:
+            continue
+        out.append({
+            'title': title,
+            'content': content[:1000],
+            'estimated_minutes': minutes,
+            'required': bool(required),
+        })
+    return out
+
+
+def _rule_framework(subject, level, weeks, weekly_hours, goal):
+    """AI 不可用时的确定性骨架：按 28/30/20/14/8 分配总时长，保证功能不断。"""
+    total_hours = max(1, int(weeks) * int(weekly_hours))
+    total_minutes = total_hours * 60
+    presets = [
+        ('基础梳理', 0.28, '目标：完成一轮通读，建立知识地图。\n产出：章节框架笔记、术语表。', True),
+        ('专项突破', 0.30, '目标：按薄弱模块分专题练习，逐项过关。\n产出：错题清单、解题模板。', True),
+        ('综合训练', 0.20, '目标：混合题型训练，提升迁移与速度。\n产出：限时训练记录与复盘。', True),
+        ('真题冲刺', 0.14, '目标：按真实考试节奏做真题，训练时间分配。\n产出：真题得分记录。', True),
+        ('查漏复盘', 0.08, '目标：回炉高频错题，形成个人易错点清单。\n产出：阶段复盘与下一步计划。', False),
+    ]
+    stages = []
+    for idx, (name, weight, content, required) in enumerate(presets, start=1):
+        minutes = max(30, int(round(total_minutes * weight / 5) * 5))
+        stages.append({
+            'title': f'第{idx}阶段 · {name}',
+            'content': content,
+            'estimated_minutes': minutes,
+            'required': required,
+        })
+    basis = f'{level}，' if level else ''
+    target = f'目标：{goal}。' if goal else ''
+    return {
+        'title': f'{subject}学习架构',
+        'description': f'面向{basis}{weeks} 周、每周 {weekly_hours} 小时的阶段骨架。{target}',
+        'target_hours': total_hours,
+        'stages': stages,
+    }
+
+
+def ai_draft_framework(session, *, subject, category_label, level='', weeks=8,
+                       weekly_hours=10, goal='', extra=''):
+    """AI 生成学习架构骨架。返回 (draft, source)，source 为 ai/rule。
+
+    draft: {title, description, target_hours, stages:[{title,content,estimated_minutes,required}]}
+    以阶段骨架为边界：不生成的课程/知识点绑定，避免把「规划」做成「代写讲义」。
+    """
+    subject = (subject or '').strip()[:60]
+    if not subject:
+        raise ValueError('请先填写学科或学习主题')
+    weeks = max(1, min(int(weeks or 8), 104))
+    weekly_hours = max(1, min(int(weekly_hours or 10), 60))
+    total_hours = weeks * weekly_hours
+    system = (
+        '你是学习规划顾问。请为学生产出可直接执行的学习阶段骨架。'
+        + _FRAMEWORK_STAGE_HINT
+        + '输出简体中文 JSON 对象，禁止 markdown 与多余文字。'
+    )
+    prompt = (
+        f'学习主题：{subject}\n学段/场景：{category_label or "自学"}\n'
+        f'当前基础：{level or "未说明"}\n目标：{goal or "系统掌握并完成阶段学习"}\n'
+        f'周期：{weeks} 周，每周投入 {weekly_hours} 小时（合计约 {total_hours} 小时）\n'
+        f'补充要求：{extra or "无"}\n\n'
+        '要求：\n'
+        '1. 生成 4~7 个递进阶段，阶段名称含序号（如「第1阶段 · 基础梳理」）；\n'
+        '2. 每阶段 estimated_minutes 为整数分钟，总和尽量接近 '
+        f'{total_hours * 60}；单阶段不超过 {max(1, weekly_hours) * 240} 分钟；\n'
+        '3. 至少有 1 个练习/真题类阶段和 1 个复盘阶段；可选阶段最多 1 个（required=false）；\n'
+        '4. 标题不超过 20 字，description 不超过 80 字；\n'
+        '5. 只输出 JSON 对象：'
+        '{"title":"...","description":"...","target_hours":60,"stages":'
+        '[{"title":"第1阶段 · 基础梳理","content":"目标：...\\n产出：...",'
+        '"estimated_minutes":900,"required":true}]}'
+    )
+    try:
+        raw = ai_client.generate_json(system, prompt, temp=0.7, max_tok=2600)
+        data = json.loads(raw)
+        stages = _normalize_stage_list(data.get('stages'))
+        if len(stages) < 2:
+            raise ValueError('AI 返回的阶段数量不足')
+        minutes_sum = sum(s['estimated_minutes'] for s in stages)
+        draft = {
+            'title': str(data.get('title') or f'{subject}学习架构').strip()[:100],
+            'description': str(data.get('description') or '').strip()[:500],
+            'target_hours': max(1, int(round(minutes_sum / 60))),
+            'stages': stages,
+        }
+        return draft, 'ai'
+    except Exception as e:
+        logger.warning(f'ai_draft_framework degraded: {e}')
+        return _rule_framework(subject, level, weeks, weekly_hours, goal), 'rule'
+
+
+def _rule_review(stages, weekly_hours=None):
+    suggestions = []
+    risks = []
+    total_minutes = sum(s.get('estimated_minutes') or 0 for s in stages)
+    titles = [str(s.get('title') or '') for s in stages]
+
+    if len(stages) < 3:
+        suggestions.append({'level': 'warn', 'text': '阶段偏少，建议至少拆成「基础—练习—复盘」三个阶段。'})
+    if len(stages) > 8:
+        suggestions.append({'level': 'info', 'text': '阶段较多，可考虑把相近阶段合并，降低执行压力。'})
+    if any(titles.count(t) > 1 for t in titles):
+        suggestions.append({'level': 'warn', 'text': '有重复的阶段名，建议改成能区分目标的名字。'})
+    if not any(('真题' in t or '冲刺' in t or '综合' in t) for t in titles):
+        suggestions.append({'level': 'info', 'text': '缺少真题或综合训练阶段，建议在后期加入一次限时训练。'})
+    if not any(('复盘' in t or '查漏' in t or '总结' in t) for t in titles):
+        suggestions.append({'level': 'info', 'text': '建议补一个复盘阶段，专门回炉错题与易忘点。'})
+    if all(s.get('required') is not False for s in stages):
+        suggestions.append({'level': 'info', 'text': '可以留 1 个阶段设为选修，时间紧时优先保必修。'})
+    max_stage = max((s.get('estimated_minutes') or 0) for s in stages) if stages else 0
+    if weekly_hours and max_stage > weekly_hours * 60 * 2.5:
+        suggestions.append({'level': 'warn', 'text': '有单阶段时长超过两周投入，建议拆小或调低该阶段分钟数。'})
+    if weekly_hours and total_minutes:
+        weeks = total_minutes / (weekly_hours * 60)
+        if weeks > 26:
+            risks.append(f'按每周 {weekly_hours} 小时计算，预计需要约 {round(weeks)} 周，周期偏长。')
+    if not suggestions and not risks:
+        suggestions.append({'level': 'ok', 'text': '结构完整、阶段递进清晰，可以按当前安排开始执行。'})
+    score = max(50, 100 - len([s for s in suggestions if s['level'] == 'warn']) * 10
+                - len([s for s in suggestions if s['level'] == 'info']) * 4
+                - len(risks) * 6)
+    return {
+        'summary': f'共 {len(stages)} 个阶段，合计约 {round(total_minutes / 60, 1)} 小时。',
+        'score': score,
+        'suggestions': suggestions[:6],
+        'risks': risks[:3],
+    }
+
+
+def ai_review_framework(session, *, subject, stages, weekly_hours=None):
+    """AI 体检学习架构。返回 (review, source)，review 含 summary/score/suggestions/risks。"""
+    stages = _normalize_stage_list(stages)
+    if not stages:
+        raise ValueError('没有可检查的阶段')
+    subject = (subject or '').strip()[:60] or '未命名主题'
+    lines = []
+    for i, s in enumerate(stages, start=1):
+        lines.append(f'{i}. {s["title"]}（{s["estimated_minutes"]} 分钟，'
+                     f'{"必修" if s["required"] else "选修"}）{s["content"]}')
+    system = (
+        '你是学习规划审阅专家。检查学生的阶段骨架是否可执行，指出结构问题。'
+        '只讨论学习安排，不评价学生本人。输出简体中文 JSON 对象，禁止多余文字。'
+    )
+    prompt = (
+        f'学习主题：{subject}\n'
+        + (f'每周可投入：{weekly_hours} 小时\n' if weekly_hours else '')
+        + '当前阶段骨架：\n' + '\n'.join(lines)[:2500]
+        + '\n\n请输出：{"summary":"一句话总评","score":0-100,'
+        '"suggestions":[{"level":"warn|info|ok","text":"具体建议"}],'
+        '"risks":["时间或执行风险"]}。建议 2~5 条，必须具体可执行。'
+    )
+    try:
+        raw = ai_client.generate_json(system, prompt, temp=0.4, max_tok=1400)
+        data = json.loads(raw)
+        suggestions = []
+        for item in (data.get('suggestions') or [])[:6]:
+            if isinstance(item, str):
+                suggestions.append({'level': 'info', 'text': item.strip()[:300]})
+            elif isinstance(item, dict) and str(item.get('text') or '').strip():
+                lv = str(item.get('level') or 'info').lower()
+                if lv not in ('warn', 'info', 'ok'):
+                    lv = 'info'
+                suggestions.append({'level': lv, 'text': str(item.get('text')).strip()[:300]})
+        risks = [str(x).strip()[:200] for x in (data.get('risks') or []) if str(x or '').strip()][:3]
+        if not suggestions:
+            raise ValueError('AI 未返回有效建议')
+        try:
+            score = int(data.get('score'))
+        except (TypeError, ValueError):
+            score = 80
+        return {
+            'summary': str(data.get('summary') or '').strip()[:300],
+            'score': max(0, min(100, score)),
+            'suggestions': suggestions,
+            'risks': risks,
+        }, 'ai'
+    except Exception as e:
+        logger.warning(f'ai_review_framework degraded: {e}')
+        return _rule_review(stages, weekly_hours), 'rule'
+
+
+def _rule_template_items(is_framework, count):
+    """新建模板的规则兜底：框架给阶段，素材模板给可执行的模块条目。"""
+    if is_framework:
+        presets = [
+            ('基础梳理', 900, '目标：完成一轮通读，建立知识地图。\n产出：章节框架笔记。', True),
+            ('专项突破', 900, '目标：按薄弱模块分专题练习。\n产出：错题清单。', True),
+            ('综合训练', 600, '目标：混合题型训练，提升迁移与速度。\n产出：限时训练记录。', True),
+            ('真题冲刺', 480, '目标：按考试节奏做真题。\n产出：得分记录与复盘。', True),
+            ('查漏复盘', 300, '目标：回炉高频错题。\n产出：易错点清单。', False),
+        ]
+    else:
+        presets = [
+            ('基础概念与术语', 600, '学习要点：核心定义、分类与适用场景。\n产出：术语卡片。', True),
+            ('核心方法与流程', 900, '学习要点：典型方法与步骤拆解。\n产出：方法清单与示例。', True),
+            ('例题与专项练习', 900, '学习要点：由易到难的配套练习。\n产出：练习记录与错题清单。', True),
+            ('综合应用', 600, '学习要点：跨章节综合问题。\n产出：综合题解答与复盘。', True),
+            ('复盘与查漏', 300, '学习要点：回炉高频错误。\n产出：个人易错点清单。', False),
+        ]
+    items = []
+    for i, (name, minutes, content, required) in enumerate(presets[:max(3, min(int(count or 5), len(presets)))], start=1):
+        title = f'第{i}阶段 · {name}' if is_framework else name
+        items.append({
+            'title': title, 'content': content,
+            'estimated_minutes': minutes, 'required': required,
+        })
+    return items
+
+
+def ai_draft_template_items(session, *, subject, title='', description='',
+                            is_framework=False, count=6, weekly_hours=10):
+    """新建模板时 AI 生成条目。返回 ({'items': [...]}, source)。
+
+    is_framework=True 时条目是阶段骨架；否则是可直接执行的模块条目。
+    两种模式都只用 module 文本，不编造课程 id、章节 id、URL 或文件名。
+    """
+    subject = (subject or '').strip()[:80]
+    if not subject:
+        raise ValueError('请先填写模板标题或学习主题')
+    title = (title or '').strip()[:100]
+    description = (description or '').strip()[:500]
+    count = max(3, min(int(count or 6), 10))
+    weekly_hours = max(1, min(int(weekly_hours or 10), 60))
+    if is_framework:
+        shape = ('生成 4~7 个递进阶段，阶段名称含序号；阶段说明只写目标/产出/检查点，'
+                 '至少含 1 个练习或真题阶段、1 个复盘阶段；可选阶段最多 1 个。')
+    else:
+        shape = ('生成 4~8 个可直接执行的学习条目（按学习顺序），每条是课程/章节/模块粒度；'
+                 '内容写学习要点与产出，不要编造网址、文件名或课程 id。')
+    system = (
+        '你是学习内容规划助手。为学生把学习主题拆成可执行的模板条目。'
+        + _FRAMEWORK_STAGE_HINT
+        + '输出简体中文 JSON 对象，禁止 markdown 与多余文字。'
+    )
+    prompt = (
+        f'模板标题：{title or subject}\n学习主题：{subject}\n'
+        f'模板简介：{description or "无"}\n每周可投入：{weekly_hours} 小时\n'
+        f'模板形态：{"学习架构（阶段骨架）" if is_framework else "素材模板（学习条目）"}\n'
+        f'请生成 {count} 条左右。{shape}\n\n'
+        '只输出 JSON 对象：{"items":[{"title":"...","content":"学习要点：...\\n产出：...",'
+        '"estimated_minutes":600,"required":true}]}'
+    )
+    try:
+        raw = ai_client.generate_json(system, prompt, temp=0.6, max_tok=1800)
+        data = json.loads(raw)
+        items = _normalize_stage_list(data.get('items'))
+        if len(items) < 3:
+            raise ValueError('AI 返回的条目数量不足')
+        return {'items': items}, 'ai'
+    except Exception as e:
+        logger.warning(f'ai_draft_template_items degraded: {e}')
+        return {'items': _rule_template_items(is_framework, count)}, 'rule'
