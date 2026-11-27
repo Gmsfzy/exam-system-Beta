@@ -181,7 +181,7 @@
         <!-- 本计划已产出的文档（v7.43 方案 A3：就地列出，不必去资料库翻；后端 L2185 早就备好只是没接） -->
         <div class="plan-docs">
           <div class="plan-docs-head" @click="togglePlanDocs(p)">
-            <span class="pd-title">📄 本计划文档<template v="planDocs[p.id]?.length">（{{ planDocs[p.id].length }}）</template></span>
+            <span class="pd-title">📄 本计划文档<span v-if="planDocs[p.id]?.length">（{{ planDocs[p.id].length }}）</span></span>
             <el-button size="small" text type="primary">{{ planDocOpen[p.id] ? '收起' : '展开' }}</el-button>
           </div>
           <div v-if="planDocOpen[p.id]" class="plan-docs-body">
