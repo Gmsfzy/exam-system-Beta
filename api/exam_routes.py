@@ -1,11 +1,11 @@
 from flask import Blueprint, request, jsonify, Response
 import io
 import json
+import logging
 import random
 from database.models import (
     User, Exam, ExamQuestion, ExamStudent, ExamSession, Answer, Result,
     Question, Notification, ExamStatusEnum, KnowledgePoint, question_knowledge_point,
-    Course,
 )
 from database import db
 
@@ -16,8 +16,11 @@ from utils.redis_cache import (
 )
 from utils.security import limiter, RateLimitConfig, verify_token
 from utils.permissions import require_teacher
+from utils.catalog_scope import normalize_scope
 
 api_exam_bp = Blueprint('api_exam', __name__)
+
+logger = logging.getLogger(__name__)
 
 # Exam.title 是 db.String(100)；与其他模块的 50 区分开。
 _TITLE_MAX = 100
@@ -85,19 +88,9 @@ def _apply_exam_config(exam, data):
         if bs < 0:
             raise ValueError('段位加分不能为负')
         exam.rank_bonus_score = bs
-    # v5.21 课程归属（可空，成绩册聚合用）
+    # v5.21 课程归属（可空，成绩册聚合用）；v7.47 存在性校验收敛到 utils.catalog_scope
     if 'course_id' in data:
-        cid = data.get('course_id')
-        if cid in (None, ''):
-            exam.course_id = None
-        else:
-            try:
-                cid = int(cid)
-            except (TypeError, ValueError):
-                raise ValueError('course_id 须为整数或留空')
-            if not db.session.get(Course, cid):
-                raise ValueError('所选课程不存在')
-            exam.course_id = cid
+        exam.course_id = normalize_scope(None, data.get('course_id'), None)['course_id']
 
 
 def _exam_config(exam):
@@ -301,6 +294,15 @@ def api_publish_exam(id):
     exam.status = ExamStatusEnum.PUBLISHED
     db.session.commit()
     invalidate_exam_cache(id)
+    # v7.46：发布后立即提醒受邀学生（旧行为只改状态发通知函数从没被调过，
+    # 学生只能自己刷页面发现有新考试）。单独包异常：考试已发布成功，通知失败
+    # 不能让接口回错说发布失败（同理需 rollback 清掉半截通知）。
+    try:
+        from api.notification_routes import create_exam_publish_notification
+        create_exam_publish_notification(exam)
+    except Exception:
+        db.session.rollback()
+        logger.exception('考试发布通知失败（非关键）exam_id=%s', id)
     return jsonify({'message': '发布成功'})
 
 @api_exam_bp.route('/exams/<int:id>', methods=['DELETE'])
@@ -493,7 +495,11 @@ def api_smart_composition(id):
         return jsonify({'message': '无权修改'}), 403
 
     data = request.get_json(silent=True) or {}
-    major_id = data.get('major_id')
+    # v7.47 主数据互通：抽题范围按「专业→课程→章节」级联校验，只选到下层时反推上级
+    try:
+        scope = normalize_scope(data.get('major_id'), data.get('course_id'), data.get('chapter_id'))
+    except ValueError as e:
+        return jsonify({'message': str(e)}), 400
     try:
         total_questions = int(data.get('total_questions', 10))
     except (TypeError, ValueError):
@@ -520,9 +526,26 @@ def api_smart_composition(id):
             difficulty_dist[diff] = percent
 
     added_ids = [eq.question_id for eq in exam.exam_questions]
+    # 存量题目多数只挂到专业、没挂课程（question.course_id 历史上可空）：选了课程但该
+    # 范围内一道题都没有时回落到专业范围并告知，避免组卷直接抽不出题
+    if scope['course_id'] or scope['chapter_id']:
+        narrow = Question.query.filter(Question.id.notin_(added_ids))
+        if scope['chapter_id']:
+            narrow = narrow.filter_by(chapter_id=scope['chapter_id'])
+        else:
+            narrow = narrow.filter_by(course_id=scope['course_id'])
+        if source_filter != 'all':
+            narrow = narrow.filter_by(source=source_filter)
+        if not narrow.first():
+            warnings.append('所选课程/章节下暂无题目，已回落到该专业的题库范围抽题')
+            scope['course_id'] = scope['chapter_id'] = None
     base_query = Question.query.filter(Question.id.notin_(added_ids))
-    if major_id:
-        base_query = base_query.filter_by(major_id=major_id)
+    # 只按最具体的一级过滤：question 的三级字段历史上不保证互相一致（大量行只挂专业），
+    # 把反推出来的专业再叠加上去会把题滤空
+    for field in ('chapter_id', 'course_id', 'major_id'):
+        if scope[field]:
+            base_query = base_query.filter_by(**{field: scope[field]})
+            break
     if source_filter != 'all':
         base_query = base_query.filter_by(source=source_filter)
 

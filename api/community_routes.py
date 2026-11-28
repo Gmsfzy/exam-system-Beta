@@ -330,10 +330,10 @@ def _auto_fold_if_needed(target_type, obj):
         obj.hidden = True
         if target_type == 'post':
             _notify(obj.author_id, None, 'hidden', post_id=obj.id,
-                    content='你的帖子因多次举报已被折叠，管理员会尽快处理')
+                    content='你的帖子因多次举报已被折叠，教师会尽快处理')
         elif target_type == 'moment':
             _notify(obj.author_id, None, 'hidden', moment_id=obj.id,
-                    content='你的动态因多次举报已被折叠，管理员会尽快处理')
+                    content='你的动态因多次举报已被折叠，教师会尽快处理')
         elif target_type == 'mcomment':
             _notify(obj.author_id, None, 'hidden', moment_id=obj.moment_id,
                     moment_comment_id=obj.id, content='你的评论因多次举报已被折叠')
@@ -399,8 +399,8 @@ def list_posts():
     if linked_type and not _validate_linked_type(linked_type):
         return _err('无效关联类型', 400)
 
-    # hidden 过滤：老师/管理员能看到全部，普通用户只能看到未被折叠的 + 自己的被折叠帖
-    if viewer and viewer.role in ('teacher', 'admin'):
+    # hidden 过滤：教师能看到全部，普通用户只能看到未被折叠的 + 自己的被折叠帖
+    if viewer and viewer.role == 'teacher':
         query = CommunityPost.query.filter_by(deleted=False)
     else:
         query = CommunityPost.query.filter_by(deleted=False)
@@ -646,8 +646,8 @@ def delete_post(post_id):
     if not post or post.deleted:
         return _err('帖子不存在或已删除', 404)
 
-    # 权限：作者本人 / 老师 / 管理员
-    if post.author_id != user.id and user.role not in ('teacher', 'admin'):
+    # 权限：作者本人 / 教师
+    if post.author_id != user.id and user.role != 'teacher':
         return _err('无权删除', 403)
 
     # 第三批：未发放的悬赏在删除时退回作者
@@ -858,12 +858,12 @@ def delete_comment(comment_id):
     if not comment or comment.deleted:
         return _err('评论不存在或已删除', 404)
 
-    # 权限：评论作者 / 帖子作者 / 老师 / 管理员
+    # 权限：评论作者 / 帖子作者 / 教师
     post = db.session.get(CommunityPost, comment.post_id)
     is_post_author = post and post.author_id == user.id
     if (comment.author_id != user.id
             and not is_post_author
-            and user.role not in ('teacher', 'admin')):
+            and user.role != 'teacher'):
         return _err('无权删除', 403)
 
     # 楼中楼：删除父评论时级联软删其所有子孙回复
@@ -1002,9 +1002,9 @@ def resolve_post(post_id):
         return _err('帖子不存在或已删除', 404)
 
     is_post_author = post.author_id == user.id
-    is_teacher_or_admin = user.role in ('teacher', 'admin')
-    if not is_post_author and not is_teacher_or_admin:
-        return _err('只有作者、老师或管理员可以标记', 403)
+    is_teacher_role = user.role == 'teacher'
+    if not is_post_author and not is_teacher_role:
+        return _err('只有作者或教师可以标记', 403)
 
     data = request.get_json(silent=True) or {}
     resolved = bool(data.get('resolved', True))
@@ -1099,11 +1099,11 @@ def read_all_notifications():
 # 第一批扩充：举报 + 折叠
 # ───────────────────────────────────────────────────────────
 
-def _require_teacher_or_admin():
+def _require_teacher():
     user = verify_token()
     if not user:
         return None, _err('请先登录', 401)
-    if user.role not in ('teacher', 'admin'):
+    if user.role != 'teacher':
         return None, _err('无权访问', 403)
     return user, None
 
@@ -1206,7 +1206,7 @@ def create_report():
 @api_community_bp.route('/community/reports', methods=['GET'])
 @limiter.limit('120/minute')
 def list_reports():
-    user, err = _require_teacher_or_admin()
+    user, err = _require_teacher()
     if err:
         return err
 
@@ -1232,7 +1232,7 @@ def list_reports():
 @api_community_bp.route('/community/reports/<int:report_id>', methods=['PUT'])
 @limiter.limit('60/minute')
 def handle_report(report_id):
-    user, err = _require_teacher_or_admin()
+    user, err = _require_teacher()
     if err:
         return err
 
@@ -1252,21 +1252,21 @@ def handle_report(report_id):
     if rep.target_type == 'dm_message':
         # 私信正文按合规要求留存，处理结论只影响举报状态，不删改原文
         if action == 'remove' and target:
-            _notify(target.sender_id, user.id, 'report', content='你的一条私信因违规被管理员处理')
+            _notify(target.sender_id, user.id, 'report', content='你的一条私信因违规被教师处理')
     elif action == 'remove' and target and not target.deleted:
         target.deleted = True
         if rep.target_type == 'post':
             _notify(target.author_id, user.id, 'report', post_id=target.id,
-                    content='你的帖子因违规已被管理员删除')
+                    content='你的帖子因违规已被教师删除')
         elif rep.target_type == 'comment':
             _notify(target.author_id, user.id, 'report', post_id=target.post_id,
-                    comment_id=target.id, content='你的评论因违规已被管理员删除')
+                    comment_id=target.id, content='你的评论因违规已被教师删除')
         elif rep.target_type == 'moment':
             _notify(target.author_id, user.id, 'report', moment_id=target.id,
-                    content='你的动态因违规已被管理员删除')
+                    content='你的动态因违规已被教师删除')
         else:
             _notify(target.author_id, user.id, 'report', moment_id=target.moment_id,
-                    moment_comment_id=target.id, content='你的评论因违规已被管理员删除')
+                    moment_comment_id=target.id, content='你的评论因违规已被教师删除')
 
     rep.status = 'handled' if action == 'remove' else 'dismissed'
     rep.handled_by = user.id
@@ -1465,7 +1465,7 @@ def list_tags():
 def get_user_profile(user_id):
     """公开个人主页：基本信息 + 发帖/评论累计 + 帖子/评论分页列表。
 
-    匿名内容只对本人和老师/管理员可见，避免通过主页反查匿名作者。"""
+    匿名内容只对本人和教师可见，避免通过主页反查匿名作者。"""
     viewer = verify_token()
 
     user = db.session.get(User, user_id)
@@ -1473,8 +1473,8 @@ def get_user_profile(user_id):
         return _err('用户不存在', 404)
 
     is_self = viewer is not None and viewer.id == user.id
-    is_teacher_or_admin = viewer is not None and viewer.role in ('teacher', 'admin')
-    can_see_anon = is_self or is_teacher_or_admin
+    is_teacher_role = viewer is not None and viewer.role == 'teacher'
+    can_see_anon = is_self or is_teacher_role
 
     page = max(1, request.args.get('page', 1, type=int))
     per_page = min(50, request.args.get('per_page', 20, type=int))
@@ -1561,7 +1561,7 @@ def get_user_profile(user_id):
 @api_community_bp.route('/community/admin/stats', methods=['GET'])
 @limiter.limit('120/minute')
 def admin_stats():
-    user, err = _require_teacher_or_admin()
+    user, err = _require_teacher()
     if err:
         return err
 
@@ -1587,7 +1587,7 @@ def admin_stats():
 @limiter.limit('120/minute')
 def admin_list_posts():
     """管理列表：包含 hidden / deleted；支持状态、分类、关键字、作者过滤。"""
-    user, err = _require_teacher_or_admin()
+    user, err = _require_teacher()
     if err:
         return err
 
@@ -1640,7 +1640,7 @@ def admin_list_posts():
 @limiter.limit('120/minute')
 def admin_list_comments():
     """评论管理列表：包含 hidden / deleted，按帖子过滤可选。"""
-    user, err = _require_teacher_or_admin()
+    user, err = _require_teacher()
     if err:
         return err
 
@@ -1685,7 +1685,7 @@ def admin_list_comments():
 @api_community_bp.route('/community/admin/posts/<int:post_id>/visibility', methods=['PUT'])
 @limiter.limit('60/minute')
 def admin_set_post_visibility(post_id):
-    user, err = _require_teacher_or_admin()
+    user, err = _require_teacher()
     if err:
         return err
 
@@ -1698,7 +1698,7 @@ def admin_set_post_visibility(post_id):
     post.hidden = hidden
     if hidden:
         _notify(post.author_id, user.id, 'hidden', post_id=post.id,
-                content='你的帖子已被管理员折叠')
+                content='你的帖子已被教师折叠')
     db.session.commit()
 
     return _ok(_post_serialize(post, user))
@@ -1707,7 +1707,7 @@ def admin_set_post_visibility(post_id):
 @api_community_bp.route('/community/admin/comments/<int:comment_id>/visibility', methods=['PUT'])
 @limiter.limit('60/minute')
 def admin_set_comment_visibility(comment_id):
-    user, err = _require_teacher_or_admin()
+    user, err = _require_teacher()
     if err:
         return err
 
@@ -1720,7 +1720,7 @@ def admin_set_comment_visibility(comment_id):
     comment.hidden = hidden
     if hidden:
         _notify(comment.author_id, user.id, 'hidden', post_id=comment.post_id,
-                comment_id=comment.id, content='你的评论已被管理员折叠')
+                comment_id=comment.id, content='你的评论已被教师折叠')
     db.session.commit()
 
     return _ok(_comment_serialize(comment, user))
@@ -1928,7 +1928,7 @@ def _moment_visibility_clause(viewer):
         return public
     own = CommunityMoment.author_id == viewer.id
     followers_only = CommunityMoment.visibility == CommunityMomentVisibilityEnum.FOLLOWERS
-    if viewer.role in ('teacher', 'admin'):
+    if viewer.role == 'teacher':
         return or_(public, followers_only, own)
     # 仅关注者可见：作者本人 + 关注了作者的人（相关 EXISTS 命中索引）
     followed_by_viewer = db.session.query(UserFollow.id).filter(
@@ -1941,7 +1941,7 @@ def _moment_visibility_clause(viewer):
 def _apply_moment_filters(query, viewer):
     """统一叠加 deleted / hidden / visibility 过滤（与帖子列表口径对齐）。"""
     query = query.filter(CommunityMoment.deleted == False)  # noqa: E712
-    if not (viewer and viewer.role in ('teacher', 'admin')):
+    if not (viewer and viewer.role == 'teacher'):
         query = query.filter(or_(
             CommunityMoment.hidden == False,  # noqa: E712
             CommunityMoment.author_id == (viewer.id if viewer else -1),
@@ -1958,7 +1958,7 @@ def _can_view_moment(moment, viewer):
         return True
     if viewer is None:
         return False
-    if viewer.role in ('teacher', 'admin'):
+    if viewer.role == 'teacher':
         return moment.visibility != CommunityMomentVisibilityEnum.PRIVATE
     if moment.visibility == CommunityMomentVisibilityEnum.FOLLOWERS:
         return UserFollow.query.filter_by(
@@ -2160,7 +2160,7 @@ def moment_feed():
             return _err('用户不存在', 404)
         query = query.filter(CommunityMoment.author_id == user_id)
         can_see_anon = viewer is not None and (
-            viewer.id == user_id or viewer.role in ('teacher', 'admin')
+            viewer.id == user_id or viewer.role == 'teacher'
         )
         if not can_see_anon:
             query = query.filter(CommunityMoment.is_anonymous == False)  # noqa: E712
@@ -2304,7 +2304,7 @@ def delete_moment(moment_id):
     moment = db.session.get(CommunityMoment, moment_id)
     if not moment or moment.deleted:
         return _err('动态不存在或已删除', 404)
-    if moment.author_id != user.id and user.role not in ('teacher', 'admin'):
+    if moment.author_id != user.id and user.role != 'teacher':
         return _err('无权删除', 403)
 
     _detach_topics(moment)
@@ -2327,7 +2327,7 @@ def list_user_moments(user_id):
 
     query = _apply_moment_filters(CommunityMoment.query.filter_by(author_id=user_id), viewer)
     can_see_anon = viewer is not None and (
-        viewer.id == user_id or viewer.role in ('teacher', 'admin')
+        viewer.id == user_id or viewer.role == 'teacher'
     )
     if not can_see_anon:
         query = query.filter(CommunityMoment.is_anonymous == False)  # noqa: E712
@@ -2528,7 +2528,7 @@ def delete_moment_comment(comment_id):
     is_moment_author = moment and moment.author_id == user.id
     if (comment.author_id != user.id
             and not is_moment_author
-            and user.role not in ('teacher', 'admin')):
+            and user.role != 'teacher'):
         return _err('无权删除', 403)
 
     to_delete = [comment]
@@ -3235,8 +3235,8 @@ def list_blocks():
 @api_community_bp.route('/community/dm/conversations/<int:conv_id>/context', methods=['GET'])
 @limiter.limit('30/minute')
 def dm_context_for_teacher(conv_id):
-    """教师/管理员凭举报查看会话最近 50 条，并写入 access log。"""
-    user, err = _require_teacher_or_admin()
+    """教师凭举报查看会话最近 50 条，并写入 access log。"""
+    user, err = _require_teacher()
     if err:
         return err
 

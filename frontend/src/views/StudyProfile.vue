@@ -33,7 +33,7 @@
           </div>
           <div class="stat-card tier">
             <span class="sc-label">当前段位</span>
-            <span class="sc-value" :style="{ color: tierColor(profile.competition.tier) }">{{ profile.competition.tier }}</span>
+            <span class="sc-value" :style="{ color: tierColor(profile.competition) }">{{ profile.competition.tier }}</span>
             <span class="sc-sub">{{ profile.competition.points }} 竞技积分</span>
           </div>
           <div class="stat-card">
@@ -117,11 +117,8 @@ ChartJS.register(RadialLinearScale, LinearScale, CategoryScale,
 const auth = useAuthStore()
 const isTeacher = computed(() => auth.user?.role === 'teacher')
 
-const TIER_COLORS = {
-  青铜: '#b08d57', 白银: '#a8b4c4', 黄金: '#f0c14b',
-  铂金: '#7fd8d8', 钻石: '#7db9f5', 王者: '#ff7a45',
-}
-const tierColor = (t) => TIER_COLORS[t] || 'var(--text-primary)'
+// 段位色取 /api/profile/study 下发的 competition.tier_color（旧本地表缺「星耀」，已删）
+const tierColor = (comp) => comp?.tier_color || 'var(--text-primary)'
 
 const profile = ref(null)
 const students = ref([])

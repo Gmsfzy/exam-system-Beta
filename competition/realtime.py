@@ -11,10 +11,6 @@ def init_realtime(sio):
     _socketio = sio
 
 
-def is_live():
-    return _socketio is not None
-
-
 def notify_leaderboard_update(competition_id, top=10):
     """榜单变动：向竞赛房间广播最新 Top10"""
     if not _socketio:

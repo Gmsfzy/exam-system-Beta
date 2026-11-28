@@ -160,7 +160,7 @@
       </div>
       <div v-if="(data.recent_materials || []).length" class="mat-cards">
         <div v-for="m in data.recent_materials" :key="m.id" class="mat-card" @click="$router.push(`/learning/materials?material=${m.id}`)">
-          <span class="mc-kind">{{ matKindLabel(m.kind) }}</span>
+          <span class="mc-kind">{{ matKindLabel(m) }}</span>
           <span class="mc-title">{{ m.title }}</span>
           <span class="mc-time">{{ (m.updated_at || '').slice(5, 10) }} 更新</span>
         </div>
@@ -610,12 +610,10 @@ async function quitReview() {
   await load()
 }
 
-// ── v7.43 方案 A2：学习资产带（与 NodeLearnView 同源形态名单） ──
-const MAT_KIND_NAMES = {
-  mindmap: '讲义+导图', lesson_plan: '教案', lecture: '结构化讲义', summary: '摘要',
-  quiz: '练习题集', video_script: '视频脚本', manual: '手写资料',
-}
-const matKindLabel = (k) => MAT_KIND_NAMES[k] || k
+// ── v7.43 方案 A2：学习资产带 ──
+// v7.45：形态中文名改取资料行的 kind_name（后端 ai_service.services.material_kind_name
+// 单一来源），原本地短名表与后端全名不一致（「讲义+导图」vs「讲义+思维导图」），已删
+const matKindLabel = (m) => m.kind_name || m.kind
 </script>
 
 <style scoped>

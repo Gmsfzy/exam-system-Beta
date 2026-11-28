@@ -50,6 +50,9 @@ from utils.notify import create_notification
 from api import learning_engine as eng
 from api.exam_engine import check_objective
 from utils.permissions import require_teacher
+from utils.course_defaults import resolve_course_credit
+from utils.namespace import (SELF_LEARN_MAJOR_NAME, SELF_LEARN_DESC_TOPIC,
+                             SELF_LEARN_DESC_FRAMEWORK, TOPIC_CHAPTER_NAME)
 from ai_service.gate import (check_ai_quota, charge_ai_quota, log_ai_usage,
                              get_quota_info)
 
@@ -2027,9 +2030,9 @@ def api_path_ai_generate():
 
 
 # 自我学习「自由主题」命名空间容器：知识点/路径的 FK 硬约束需要一个专业+课程+章节作落点。
-# 该专业由自我学习子系统在服务端代建，并对教师/学生一视同仁（不分角色），
-# 同时从考试侧专业/课程列表过滤掉（见 major_routes/course_routes），以免污染考试目录。
-SELF_LEARN_MAJOR_NAME = '自由学习空间'
+# 该专业由自我学习子系统在服务端代建，并对教师/学生一视同仁（不分角色）。
+# 名字/描述等常量收敛在 utils.namespace，考试侧（major_routes/course_routes）同源引用：
+# v7.5 起不再从考试目录里屏蔽，改打 origin 标记返回、前端分组呈现。
 
 
 def _get_or_create_topic_container(topic_title):
@@ -2037,18 +2040,19 @@ def _get_or_create_topic_container(topic_title):
     major = Major.query.filter_by(name=SELF_LEARN_MAJOR_NAME).first()
     if not major:
         major = Major(name=SELF_LEARN_MAJOR_NAME[:50],
-                      description='自我学习：用户自定义主题自动生成的学习空间')
+                      description=SELF_LEARN_DESC_TOPIC)
         db.session.add(major)
         db.session.flush()
     course_name = (topic_title or '自由主题')[:50]
     course = Course.query.filter_by(major_id=major.id, name=course_name).first()
     if not course:
-        course = Course(name=course_name, major_id=major.id)
+        course = Course(name=course_name, major_id=major.id,
+                        credit=resolve_course_credit(course_name, None))
         db.session.add(course)
         db.session.flush()
-    chapter = Chapter.query.filter_by(course_id=course.id, name='核心知识体系').first()
+    chapter = Chapter.query.filter_by(course_id=course.id, name=TOPIC_CHAPTER_NAME).first()
     if not chapter:
-        chapter = Chapter(name='核心知识体系', course_id=course.id, order_num=1)
+        chapter = Chapter(name=TOPIC_CHAPTER_NAME, course_id=course.id, order_num=1)
         db.session.add(chapter)
         db.session.flush()
     return major, course, chapter
@@ -2587,9 +2591,12 @@ def _tpl_item_to_dict(it):
     }
 
 
-def _tpl_to_dict(t, current_user_id=None, with_items=False, items=None):
+def _tpl_to_dict(t, current_user=None, with_items=False, items=None):
     # items 可由列表接口批量预取后传入，避免每行都触发一次关联查询（N+1）
+    # current_user 传用户对象而非裸 id：内置框架的可编辑性要看角色（v7.45），
+    # 判定只在这两处（后端算 can_edit / can_restore）出现，前端不再重复一套角色规则。
     items = list(items) if items is not None else t.items
+    uid = current_user.id if current_user is not None else None
     d = {
         'id': t.id,
         'title': t.title,
@@ -2602,6 +2609,7 @@ def _tpl_to_dict(t, current_user_id=None, with_items=False, items=None):
         'category_label': PlanCategoryEnum.label(t.category),
         'is_framework': bool(t.is_framework),
         'is_builtin': bool(t.is_builtin),
+        'seed_key': t.seed_key,
         'template_type': t.template_type,
         'visibility': t.visibility,
         'difficulty': t.difficulty,
@@ -2609,7 +2617,9 @@ def _tpl_to_dict(t, current_user_id=None, with_items=False, items=None):
         'use_count': t.use_count or 0,
         'owner_id': t.owner_id,
         'owner_name': t.owner.username if t.owner else None,
-        'is_mine': bool(current_user_id and t.owner_id == current_user_id),
+        'is_mine': bool(uid and t.owner_id == uid),
+        'can_edit': _tpl_can_edit(t, current_user),
+        'can_restore': bool(t.seed_key) and bool(current_user is not None and current_user.is_teacher()),
         'items_count': len(items),
         'total_minutes': sum(i.estimated_minutes or 0 for i in items),
         'created_at': iso_local(t.created_at),
@@ -2732,12 +2742,46 @@ def _replace_tpl_items(tpl, raw_items, framework=False):
         db.session.add(item)
 
 
-def _get_own_template(user, tid):
+def _tpl_can_edit(t, user):
+    """这套模板当前用户能不能改（唯一判定处，接口闸门 _get_own_template 与此同口径）。
+
+    内置框架对教师开放编辑（保存即本地化），对学生只读；非内置行仍归创建者。
+    """
+    if user is None:
+        return False
+    if t.is_builtin:
+        return bool(user.is_teacher())
+    return t.owner_id == user.id
+
+
+def _localize_builtin(tpl, user):
+    """教师改动内置框架 → 本地化：脱离内置身份、归属该教师，seed_key 保留作恢复锚点。
+
+    本地化后 `ensure_plan_frameworks` 按 seed_key 判重会认这套已存在、不再覆盖教师的改动，
+    而没被改过的仍能在版本升级时补种；想回到出厂内容走「恢复内置」接口。
+    """
+    tpl.is_builtin = False
+    tpl.owner_id = user.id
+    # 瞬时属性：让本次保存的回复能说清「这套原本是内置的」，避免教师误以为自己改坏了系统模板
+    tpl._just_localized = True
+
+
+def _get_own_template(user, tid, deny_builtin=False):
     tpl = db.session.get(PlanTemplate, tid)
     if not tpl:
         return None, (jsonify({'message': '模板不存在'}), 404)
     if tpl.is_builtin:
-        return None, (jsonify({'message': '系统内置框架不可编辑或删除'}), 403)
+        # v7.45 起内置框架不再冻结（旧口径是一律 403，教师想改只能等改代码，形成死路）：
+        # 教师可直接编辑，命中即本地化；学生仍只读，其入口是「复制成我的」。
+        # 删除保持拦截——出厂种子会在下次启动按 seed_key 补回，静默补回比报错更难解释。
+        if not user.is_teacher():
+            return None, (jsonify({'message': '系统内置框架仅教师可维护，学生请使用「复制成我的」'}), 403)
+        if deny_builtin:
+            return None, (jsonify({'message': '内置框架删除后会在下次启动按出厂内容补回；'
+                                              '需要定制请直接编辑（编辑后即为你的本地版本），'
+                                              '或用「恢复内置」回到出厂内容'}), 403)
+        _localize_builtin(tpl, user)
+        return tpl, None
     if tpl.owner_id != user.id:
         return None, (jsonify({'message': '只有模板创建者可以修改'}), 403)
     return tpl, None
@@ -2767,9 +2811,39 @@ def api_plan_categories():
     } for key in PlanCategoryEnum.ALL])
 
 
+def _major_index():
+    """专业目录一次取齐：name → [id]（用于判同名是否唯一）、id → name、id → 课程数。
+
+    规划仓的映射回显与同名建议都读它，避免逐行查专业再数课程（N+1）。"""
+    by_name, names = {}, {}
+    for mid, mname in Major.query.with_entities(Major.id, Major.name).all():
+        by_name.setdefault(mname, []).append(mid)
+        names[mid] = mname
+    courses = dict(db.session.query(Course.major_id, func.count(Course.id))
+                   .group_by(Course.major_id).all())
+    return by_name, names, courses
+
+
+def _resolve_major(raw):
+    """把传进来的 major_id 归一成 (Major 或 None, 错误文案)；留空表示不映射/解绑。"""
+    if raw is None or raw == '' or raw == 0 or raw == '0':
+        return None, None
+    try:
+        mid = int(raw)
+    except (TypeError, ValueError):
+        return None, '专业须为整数或留空'
+    major = db.session.get(Major, mid)
+    if not major:
+        return None, '所选专业不存在'
+    return major, None
+
+
 @api_learning_bp.route('/learning/plan-templates/subjects', methods=['GET'])
 def api_plan_subjects():
-    """学科/专业目录：内置 + 我的自建，按分类筛选并带模板数"""
+    """学科/专业目录：内置 + 我的自建，按分类筛选并带模板数
+
+    v7.47 起附带与教学侧专业的映射（major_id/major_name/major_courses）与同名建议，
+    让规划仓看得见他模块共用的那套专业/课程。"""
     user, err = _require_login()
     if err:
         return err
@@ -2789,20 +2863,37 @@ def api_plan_subjects():
         cnt_q = cnt_q.filter(PlanTemplate.is_framework.is_(True))
     counts = dict(cnt_q.group_by(PlanTemplate.subject_id).all())
 
-    return jsonify([{
-        'id': s.id,
-        'name': s.name,
-        'category': s.category,
-        'is_builtin': bool(s.is_builtin),
-        'is_mine': bool(s.owner_id and s.owner_id == user.id),
-        'templates_count': counts.get(s.id, 0),
-    } for s in rows])
+    by_name, major_names, major_courses = _major_index()
+    out = []
+    for s in rows:
+        # 同名只对应一个专业才给建议：major.name 仅在 department_id 内唯一，
+        # 多个同名不猜归属，交人工绑定。
+        cand = by_name.get(s.name) or []
+        suggested = cand[0] if len(cand) == 1 else None
+        mapped = bool(s.major_id)
+        out.append({
+            'id': s.id,
+            'name': s.name,
+            'category': s.category,
+            'is_builtin': bool(s.is_builtin),
+            'is_mine': bool(s.owner_id and s.owner_id == user.id),
+            'templates_count': counts.get(s.id, 0),
+            'major_id': s.major_id,
+            'major_name': major_names.get(s.major_id) if mapped else None,
+            'major_courses': major_courses.get(s.major_id, 0) if mapped else 0,
+            'suggested_major_id': None if mapped else suggested,
+            'suggested_major_name': major_names.get(suggested) if (suggested and not mapped) else None,
+        })
+    return jsonify(out)
 
 
 @api_learning_bp.route('/learning/plan-templates/subjects', methods=['POST'])
 @limiter.limit(RateLimitConfig.DATA_WRITE)
 def api_plan_subject_create():
-    """自行添加学科/专业：同一分类下名称唯一，归创建者所有"""
+    """自行添加学科/专业：同一分类下名称唯一，归创建者所有
+
+    可带 major_id 手工指向教学侧专业；不指定时按同名自动关联（仅唯一同名），
+    让自我学习/考试侧已有的专业立即在规划仓里接上。"""
     user, err = _require_login()
     if err:
         return err
@@ -2817,14 +2908,62 @@ def api_plan_subject_create():
     if PlanSubject.query.filter_by(category=category, name=name).first():
         return jsonify({'message': '该分类下已有同名学科'}), 400
 
-    subj = PlanSubject(name=name, category=category, owner_id=user.id)
+    major, merr = _resolve_major(data.get('major_id'))
+    if merr:
+        return jsonify({'message': merr}), 400
+    if not major and data.get('major_id') in (None, '', 0, '0'):
+        cand = Major.query.filter_by(name=name).all()
+        if len(cand) == 1:
+            # 多个同名专业不猜归属，保持无映射由用户自己在列表里绑
+            major = cand[0]
+
+    subj = PlanSubject(name=name, category=category, owner_id=user.id,
+                       major_id=major.id if major else None)
     db.session.add(subj)
     db.session.commit()
     return jsonify({
         'id': subj.id, 'name': subj.name, 'category': subj.category,
         'is_builtin': False, 'is_mine': True, 'templates_count': 0,
-        'message': '学科已添加',
+        'major_id': subj.major_id,
+        'major_name': major.name if major else None,
+        'major_courses': Course.query.filter_by(major_id=subj.major_id).count() if subj.major_id else 0,
+        'suggested_major_id': None, 'suggested_major_name': None,
+        'message': '学科已添加' + (f'，已关联专业「{major.name}」' if major else ''),
     }), 201
+
+
+@api_learning_bp.route('/learning/plan-templates/subjects/<int:sid>/major', methods=['PUT'])
+@limiter.limit(RateLimitConfig.DATA_WRITE)
+def api_plan_subject_bind_major(sid):
+    """绑定/解绑教学侧专业（v7.47 主数据映射）
+
+    权限跟“谁能动这个学科”一致：自建学科仅本人，内置学科仅教师。"""
+    user, err = _require_login()
+    if err:
+        return err
+
+    subj = db.session.get(PlanSubject, sid)
+    if not subj:
+        return jsonify({'message': '学科不存在'}), 404
+    if subj.owner_id is None:
+        if not user.is_teacher():
+            return jsonify({'message': '内置学科的专业映射只能由教师调整'}), 403
+    elif subj.owner_id != user.id:
+        return jsonify({'message': '只能调整自己添加的学科'}), 403
+
+    data = request.get_json(silent=True) or {}
+    major, merr = _resolve_major(data.get('major_id'))
+    if merr:
+        return jsonify({'message': merr}), 400
+
+    subj.major_id = major.id if major else None
+    db.session.commit()
+    return jsonify({
+        'id': subj.id, 'major_id': subj.major_id,
+        'major_name': major.name if major else None,
+        'major_courses': Course.query.filter_by(major_id=subj.major_id).count() if subj.major_id else 0,
+        'message': (f'已关联专业「{major.name}」' if major else '已解除专业关联'),
+    })
 
 
 @api_learning_bp.route('/learning/plan-templates/subjects/<int:sid>', methods=['DELETE'])
@@ -2958,7 +3097,7 @@ def api_plan_template_list():
             item_map[it.template_id].append(it)
     return jsonify({
         'total': total, 'page': page, 'per_page': per_page,
-        'items': [_tpl_to_dict(t, user.id, items=item_map.get(t.id, [])) for t in rows],
+        'items': [_tpl_to_dict(t, user, items=item_map.get(t.id, [])) for t in rows],
     })
 
 
@@ -2993,13 +3132,16 @@ def api_plan_template_detail(tid):
         return jsonify({'message': '模板不存在'}), 404
     if tpl.visibility != 'public' and tpl.owner_id != user.id:
         return jsonify({'message': '模板不存在'}), 404
-    return jsonify(_tpl_to_dict(tpl, user.id, with_items=True))
+    return jsonify(_tpl_to_dict(tpl, user, with_items=True))
 
 
 @api_learning_bp.route('/learning/plan-templates/<int:tid>/fork', methods=['POST'])
 @limiter.limit(RateLimitConfig.DATA_WRITE)
 def api_plan_template_fork(tid):
-    """复制为我的模板：内置/他人公开架构不可改，但可一键拷贝成私有副本再调整。"""
+    """复制为我的模板：他人公开架构不改原件，一键拷贝成私有副本再调整。
+
+    副本不带 seed_key（不是出厂行），因此不会被内置补种/恢复逻辑牵连。
+    """
     user, err = _require_login()
     if err:
         return err
@@ -3041,7 +3183,7 @@ def api_plan_template_fork(tid):
     return jsonify({
         'message': f'已复制为「{copy.title}」，可继续调整阶段',
         'template_id': copy.id,
-        'template': _tpl_to_dict(copy, user.id, with_items=True),
+        'template': _tpl_to_dict(copy, user, with_items=True),
     }), 201
 
 
@@ -3151,7 +3293,10 @@ def api_plan_template_update(tid):
             db.session.rollback()
             return jsonify({'message': '学习架构模板只能包含阶段/模块条目'}), 400
     db.session.commit()
-    return jsonify({'message': '已保存', 'template': _tpl_to_dict(tpl, user.id, with_items=True)})
+    localized = getattr(tpl, '_just_localized', False)
+    msg = ('已保存（内置框架已转为你的本地版本，后续启动不再覆盖，可用「恢复内置」回到出厂内容）'
+           if localized else '已保存')
+    return jsonify({'message': msg, 'template': _tpl_to_dict(tpl, user, with_items=True)})
 
 
 @api_learning_bp.route('/learning/plan-templates/<int:tid>', methods=['DELETE'])
@@ -3159,14 +3304,69 @@ def api_plan_template_delete(tid):
     user, err = _require_login()
     if err:
         return err
-    tpl, err = _get_own_template(user, tid)
+    tpl, err = _get_own_template(user, tid, deny_builtin=True)
     if err:
         return err
 
+    seed_key = tpl.seed_key          # 先取：行删掉后属性不可靠
     db.session.delete(tpl)
+    if seed_key:
+        # 删的是出厂框架（已本地化那份）：同步登记退役，否则下次启动按 seed_key
+        # 查不到这一行会静默重灌一套内置，等于删了个寂寞
+        from database.init_data import retire_framework_seed
+        retire_framework_seed(seed_key)
     db.session.commit()
+    if seed_key:
+        from utils.sys_config import invalidate
+        invalidate()                 # 退役名单变了，不让启动补种拿旧缓存重灌
     # 已生成的个人路径是独立副本，不随模板删除
-    return jsonify({'message': '模板已删除，已生成的个人路径不受影响'})
+    msg = '模板已删除，已生成的个人路径不受影响'
+    if seed_key:
+        msg += ('；这套出厂框架已登记退役，重启不会再自动补回'
+                '（清空运营参数 plan.retired_seed_keys 可恢复）')
+    return jsonify({'message': msg})
+
+
+@api_learning_bp.route('/learning/plan-templates/<int:tid>/restore-builtin', methods=['POST'])
+@limiter.limit(RateLimitConfig.DATA_WRITE)
+def api_plan_template_restore_builtin(tid):
+    """教师把已本地化的内置框架恢复成出厂内容：删本地行、按 seed_key 重灌。
+
+    删除必须逐条 ORM（离线镜像靠会话事件捕获，bulk delete 会让镜像残留旧行撞唯一约束）；
+    重灌后 seed_key 不变，启动补种判重时认得这套已存在，不会二次插入。
+    """
+    user, err = _require_login()
+    if err:
+        return err
+    if not user.is_teacher():
+        return jsonify({'message': '仅教师可恢复内置框架'}), 403
+    tpl = db.session.get(PlanTemplate, tid)
+    if not tpl:
+        return jsonify({'message': '模板不存在'}), 404
+    if not tpl.seed_key:
+        return jsonify({'message': '该模板不是出厂内置框架，没有可恢复的出厂内容'}), 400
+    if tpl.is_builtin:
+        return jsonify({'message': '当前已是出厂内容',
+                        'template': _tpl_to_dict(tpl, user, with_items=True)})
+
+    from database.init_data import find_framework_seed, create_framework
+    seed = find_framework_seed(tpl.seed_key)
+    if seed is None:
+        return jsonify({'message': '出厂内容已随版本调整，这套框架不再提供'}), 404
+    for it in PlanTemplateItem.query.filter_by(template_id=tpl.id).all():
+        db.session.delete(it)
+    key = tpl.seed_key
+    db.session.delete(tpl)
+    db.session.flush()
+    fresh = create_framework(seed)
+    # 恢复出厂顺手撤掉退役登记，否则这一行以后被删也不会再补种
+    from database.init_data import unretire_framework_seed
+    unretire_framework_seed(key)
+    db.session.commit()
+    from utils.sys_config import invalidate
+    invalidate()
+    return jsonify({'message': '已恢复为出厂内容',
+                    'template': _tpl_to_dict(fresh, user, with_items=True)})
 
 
 @api_learning_bp.route('/learning/plan-templates/<int:tid>/items', methods=['POST'])
@@ -3580,11 +3780,11 @@ def api_plan_template_use(tid):
     major_id = data.get('major_id') or tpl.major_id
     if not major_id and tpl.is_framework:
         # 学习架构跨学段通用（中学/小学/社会/考证），不强绑真实专业：
-        # 复用自我学习的「自由学习空间」作命名容器，考试目录侧已过滤该专业
+        # 复用自我学习的「自由学习空间」作命名容器，考试侧按 origin 标记分组可见
         major = Major.query.filter_by(name=SELF_LEARN_MAJOR_NAME).first()
         if not major:
             major = Major(name=SELF_LEARN_MAJOR_NAME[:50],
-                          description='自我学习：学习架构模板生成的学习空间')
+                          description=SELF_LEARN_DESC_FRAMEWORK)
             db.session.add(major)
             db.session.flush()
         major_id = major.id
@@ -4108,7 +4308,9 @@ def api_today():
     week_start = day_start - timedelta(days=6)
     recent_rows = StudyMaterial.query.filter_by(user_id=user.id, status='active') \
         .order_by(StudyMaterial.updated_at.desc()).limit(30).all()
-    recent_materials = [{'id': m.id, 'kind': m.kind, 'title': m.title,
+    from ai_service.services import material_kind_name
+    recent_materials = [{'id': m.id, 'kind': m.kind,
+                         'kind_name': material_kind_name(m.kind), 'title': m.title,
                          'updated_at': iso_local(m.updated_at)} for m in recent_rows[:3]]
     material_stats = {
         'total': StudyMaterial.query.filter_by(user_id=user.id, status='active').count(),
@@ -4684,13 +4886,16 @@ def api_my_knowledge():
     # 资料库反向索引：我的 active 资料按知识点归组（v7.14 打通知识库↔资料库）。
     # 只取本人资料，他人公开资料不混进「我的」；单 KP 截断避免树里塞长篇目录。
     mat_map = defaultdict(list)
+    from ai_service.services import material_kind_name
     mats = StudyMaterial.query.filter(
         StudyMaterial.user_id == user.id,
         StudyMaterial.status == 'active',
         StudyMaterial.knowledge_point_id.in_(kp_ids)
     ).order_by(StudyMaterial.updated_at.desc()).all()
     for mt in mats:
-        mat_map[mt.knowledge_point_id].append({'id': mt.id, 'kind': mt.kind, 'title': mt.title})
+        mat_map[mt.knowledge_point_id].append(
+            {'id': mt.id, 'kind': mt.kind, 'kind_name': material_kind_name(mt.kind),
+             'title': mt.title})
 
     # v7.43 方案 A6：反链「该 KP 属于哪些学习路径」，一次 IN join 批量（A7 的 _kp_path_map 同源）
     paths_map = _kp_path_map(kp_ids)
@@ -7615,7 +7820,9 @@ def _attachments_out(m):
 
 
 def _material_to_dict(m, with_content=False, current_user_id=None):
-    d = {'id': m.id, 'title': m.title, 'kind': m.kind, 'subject': m.subject,
+    from ai_service.services import material_kind_name
+    d = {'id': m.id, 'title': m.title, 'kind': m.kind,
+         'kind_name': material_kind_name(m.kind), 'subject': m.subject,
          'difficulty': m.difficulty, 'folder_id': m.folder_id, 'source': m.source,
          'is_public': bool(m.is_public), 'views': m.views,
          'status': m.status, 'knowledge_point_id': m.knowledge_point_id,
@@ -7687,16 +7894,17 @@ def api_material_generate():
     # 中途切页/刷新就错过当场 toast；降级（AI 不可用）不发通知，否则是在误报成功
     if not degraded:
         try:
-            from ai_service.services import MATERIAL_KIND_NAMES
+            from ai_service.services import material_kind_name
             create_notification(
-                user.id, f'{MATERIAL_KIND_NAMES.get(kind, "学习资料")}已生成',
-                f'「{m.title}」已存入资料库，可在线阅读或继续公开到学习广场。',
+                user.id, f'{material_kind_name(kind)}已生成',
+                f'「{m.title}」已存入资料库，可在线阅读或在资料库设为公开。',
                 type='success', related_type='material', related_id=m.id)
         except Exception:
             db.session.rollback()
             logger.exception('[learning] 资料生成通知创建失败 material_id=%s', m.id)
+    from ai_service.services import material_kind_name as _mkn
     return jsonify({'material': _material_to_dict(m, with_content=True),
-                    'kind': kind, 'decided_by': decided_by,
+                    'kind': kind, 'kind_name': _mkn(kind), 'decided_by': decided_by,
                     'source': 'rule' if degraded else 'ai'})
 
 
@@ -7749,17 +7957,16 @@ def _kind_groups(user):
     骨架，数字乱跳会让人怀疑自己点错了。库里出现表外形态（历史数据或新增形态
     未入顺序表）也要尾随露出来，不能静默吞掉（资产驱动收录的同一条教训）。
     """
-    from ai_service.services import MATERIAL_KIND_NAMES
+    from ai_service.services import material_kind_name
     rows = (db.session.query(StudyMaterial.kind, func.count(StudyMaterial.id))
             .filter(StudyMaterial.user_id == user.id,
                     StudyMaterial.status == 'active')
             .group_by(StudyMaterial.kind).all())
     counts = dict(rows)
-    names = dict(MATERIAL_KIND_NAMES)
-    names['manual'] = '手写资料'
-    out = [{'kind': k, 'name': names.get(k, k), 'count': counts.get(k, 0)}
+    out = [{'kind': k, 'name': material_kind_name(k), 'count': counts.get(k, 0)}
            for k in _KIND_ORDER]
-    out += [{'kind': k, 'name': names.get(k, k), 'count': c}
+    # 表外形态直接露码，不拢到「学习文档」——否则看不出是哪个历史/新增形态
+    out += [{'kind': k, 'name': k, 'count': c}
             for k, c in counts.items() if k not in _KIND_ORDER]
     return out
 

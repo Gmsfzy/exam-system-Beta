@@ -274,7 +274,7 @@ const canDelete = (c) => {
   if (!isLoggedIn.value) return false
   return c.author_id === currentUserId.value
     || moment.value?.author_id === currentUserId.value
-    || ['teacher', 'admin'].includes(auth.user?.role)
+    || auth.user?.role === 'teacher'
 }
 
 const collectDescendants = (id, acc = new Set()) => {

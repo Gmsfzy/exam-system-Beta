@@ -11,6 +11,11 @@
         <el-select v-model="filters.kind" placeholder="全部类型" clearable style="width: 150px" @change="loadMaterials">
           <el-option v-for="o in kindOptions" :key="o.kind" :value="o.kind" :label="o.name" />
         </el-select>
+        <!-- v7.44 公开资料栏才有排序（沿用原学习广场的热度口径：浏览 + 收藏×5）-->
+        <el-radio-group v-if="nav === 'public'" v-model="publicSort" size="small" @change="loadMaterials">
+          <el-radio-button value="latest">最新</el-radio-button>
+          <el-radio-button value="hot">最热</el-radio-button>
+        </el-radio-group>
         <el-button @click="openFolderCreate">新建文件夹</el-button>
         <el-button @click="openEdit(null)">新建资料</el-button>
         <el-button type="primary" @click="genVisible = true">AI 生成</el-button>
@@ -25,6 +30,10 @@
         </div>
         <div class="folder-item" :class="{ active: nav === 'fav' }" @click="setNav('fav')">
           <span>⭐ 我的收藏</span>
+        </div>
+        <!-- v7.44 学习广场下线后，公开资料浏览收敛到本栏：收藏要有「发现」入口，否则只剩取消收藏 -->
+        <div class="folder-item" :class="{ active: nav === 'public' }" @click="setNav('public')">
+          <span>🌐 公开资料</span>
         </div>
         <el-divider content-position="left">按类型归档</el-divider>
         <div v-for="g in kindGroups" :key="g.kind" class="folder-item kind-item"
@@ -56,8 +65,9 @@
       <div class="material-panel">
         <!-- v7.43 方案 A8：空态即引导——就地给动作按钮，不让用户只看见一句死文案 -->
         <el-empty v-if="!loading && !materials.length" :description="emptyText">
-          <el-button v-if="nav !== 'fav'" type="primary" @click="genVisible = true">✨ 用 AI 生成第一份学习文档</el-button>
-          <el-button v-if="nav === 'fav'" @click="setNav('all')">回全部资料看看</el-button>
+          <el-button v-if="nav !== 'fav' && nav !== 'public'" type="primary" @click="genVisible = true">✨ 用 AI 生成第一份学习文档</el-button>
+          <el-button v-if="nav === 'fav'" @click="setNav('public')">去公开资料看看</el-button>
+          <el-button v-if="nav === 'public'" @click="setNav('all')">回我的资料</el-button>
         </el-empty>
         <div v-for="m in materials" :key="m.id" class="mat-card" v-loading="loading">
           <div class="mat-main" @click="openView(m)">
@@ -81,24 +91,50 @@
               <span>· 👁 {{ m.views }}</span>
               <span>· ❤ {{ m.fav_count }}</span>
               <span>· {{ (m.updated_at || '').slice(0, 10) }}</span>
-              <span v-if="m.author && nav === 'fav'">· 作者 {{ m.author }}</span>
+              <span v-if="m.author && (nav === 'fav' || nav === 'public')">· 作者
+                <a class="mat-anchor" @click.stop="openProfile(m.owner_id)">{{ m.author }}</a></span>
             </div>
           </div>
           <div class="mat-ops">
-            <template v-if="nav !== 'fav'">
+            <!-- 分支顺序不可颠倒：public 栏若排在「非收藏」之后，会错拿到自己的编辑/删除按钮（v7.44 实测撞过）-->
+            <template v-if="nav === 'public'">
+              <el-button size="small" text @click="openView(m)">查看</el-button>
+              <el-button v-if="m.owner_id !== myId" size="small" text type="warning" @click="favToggle(m)">
+                {{ m.is_favorited ? '已收藏' : '收藏' }}
+              </el-button>
+              <el-button v-if="m.owner_id !== myId" size="small" text @click="openReport(m)">举报</el-button>
+            </template>
+            <template v-else-if="nav === 'fav'">
+              <el-button size="small" text @click="openView(m)">查看</el-button>
+              <el-button size="small" text type="warning" @click="favToggle(m)">
+                {{ m.is_favorited ? '取消收藏' : '收藏' }}
+              </el-button>
+              <el-button size="small" text @click="openReport(m)">举报</el-button>
+            </template>
+            <template v-else>
               <el-button size="small" text @click="openEdit(m)">编辑</el-button>
               <el-button size="small" text @click="togglePublic(m)">{{ m.is_public ? '取消公开' : '公开' }}</el-button>
               <el-popconfirm title="删除该资料？" @confirm="removeMaterial(m)">
                 <template #reference><el-button size="small" text type="danger">删除</el-button></template>
               </el-popconfirm>
             </template>
-            <el-button v-else size="small" text @click="openView(m)">查看</el-button>
           </div>
         </div>
       </div>
     </div>
 
-    <!-- 查看对话框：宽/高可拖拽、可全屏、字号可调，选择记在本地（v7.18 需求 f） -->
+    <!-- 举报对话框（v7.44 从已下线的学习广场迁入；教师处理在「AI 治理」面板）-->
+    <el-dialog v-model="reportVisible" title="举报资料" width="420px">
+      <p class="rp-hint">举报「{{ reportMat?.title }}」，教师核实后处理</p>
+      <el-input v-model="reportReason" type="textarea" :rows="3" maxlength="200" show-word-limit
+                placeholder="请说明违规原因（色情暴力/抄袭/虚假内容…）" />
+      <template #footer>
+        <el-button @click="reportVisible = false">取消</el-button>
+        <el-button type="danger" :loading="reporting" @click="submitReport">提交举报</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 查看对话框：宽/高可拖拽、可全屏、字号可调，选择记在本地（v7.18 需求 f）-->
     <el-dialog v-model="viewVisible" :title="viewMat?.title" :width="viewSize.w + 'px'"
                :top="viewSize.top + 'px'" :fullscreen="viewSize.full"
                :close-on-click-modal="false" class="mat-view-dlg">
@@ -122,7 +158,7 @@
       </template>
       <div v-if="viewMat" class="view-body" ref="viewBody" :style="viewBodyStyle">
         <div class="view-head">
-          <el-tag size="small" effect="plain">{{ KINDS[viewMat.kind] || viewMat.kind }}</el-tag>
+          <el-tag size="small" effect="plain">{{ viewMat.kind_name || KINDS[viewMat.kind] || viewMat.kind }}</el-tag>
           <span class="view-meta">作者 {{ viewMat.author }} · 👁 {{ viewMat.views }} · ❤ {{ viewMat.fav_count }}
             <template v-if="viewMat.subject"> · {{ viewMat.subject }}</template></span>
           <el-button v-if="viewMat.owner_id !== myId && viewMat.is_public" size="small"
@@ -163,7 +199,7 @@
           <AttachmentEditor v-model="editForm.attachments" />
         </el-form-item>
         <el-form-item label="公开"><el-switch v-model="editForm.is_public" />
-          <span class="tip">公开后出现在学习广场，可被收藏/举报（附件同样对他人可读）</span></el-form-item>
+          <span class="tip">公开后他人可只读浏览，可被收藏/举报（附件同样对他人可读）</span></el-form-item>
       </el-form>
       <template #footer>
         <el-button @click="editVisible = false">取消</el-button>
@@ -237,6 +273,7 @@ const folders = ref([])
 const kindGroups = ref([])
 const quota = ref(null)
 const nav = ref('all')
+const publicSort = ref('latest')   // v7.44 公开资料栏排序（最新 / 最热）
 const filters = reactive({ q: '', kind: '', folder_id: null })
 
 const kindOptions = computed(() => kindGroups.value.length
@@ -249,7 +286,8 @@ const currentKindName = computed(() => filters.kind ? kindName(filters.kind) : '
 // 筛空了得说清是哪一栏空：旧文案不分场景一律说“资料库空空如也”，
 // 用户点了「教案」栏看到空页会误以为整个库被清了。
 const emptyText = computed(() => {
-  if (nav.value === 'fav') return '还没有收藏，去学习广场逛逛吧'
+  if (nav.value === 'fav') return '还没有收藏：在「公开资料」栏收藏他人资料后会出现在这里'
+  if (nav.value === 'public') return '还没有人公开资料：在自己的资料卡片上点「公开」就会出现在这一栏'
   if (filters.kind) return `「${currentKindName.value}」还没有资料，可在学习计划页选该类型生成，或新建一份手写资料`
   if (filters.q) return '没有匹配的资料，换个关键词试试'
   if (nav.value === 'folder') return '这个文件夹里还没有资料'
@@ -260,6 +298,12 @@ async function loadMaterials() {
   loading.value = true
   try {
     const params = { q: filters.q || undefined, kind: filters.kind || undefined }
+    // v7.44 公开资料浏览从已下线的学习广场收进本栏，直接复用原只读接口，后端零改动
+    if (nav.value === 'public') {
+      const { data } = await request.get('/api/learning/explore', { params: { ...params, sort: publicSort.value } })
+      materials.value = data.items || []
+      return
+    }
     if (nav.value === 'fav') params.favorite = 1
     if (nav.value === 'folder') params.folder_id = filters.folder_id
     const { data } = await request.get('/api/learning/materials', { params })
@@ -399,7 +443,7 @@ async function saveMaterial() {
 async function togglePublic(m) {
   try {
     await request.put(`/api/learning/materials/${m.id}`, { is_public: !m.is_public })
-    ElMessage.success(m.is_public ? '已取消公开' : '已公开到学习广场')
+    ElMessage.success(m.is_public ? '已取消公开' : '已设为公开，他人可只读浏览')
     loadMaterials()
   } catch (e) { /* 拦截器提示 */ }
 }
@@ -411,10 +455,34 @@ async function removeMaterial(m) {
 }
 
 async function favToggle(m) {
-  const { data } = await request.post(`/api/learning/materials/${m.id}/favorite`)
-  m.is_favorited = data.favorited
-  m.fav_count = data.fav_count
-  ElMessage.success(data.message)
+  try {
+    const { data } = await request.post(`/api/learning/materials/${m.id}/favorite`)
+    m.is_favorited = data.favorited
+    m.fav_count = data.fav_count
+    ElMessage.success(data.message)
+    // 收藏栏里取消收藏后这条就该从视图退掉，否则挂着一排“取消收藏”的假状态
+    if (nav.value === 'fav' && !data.favorited) loadMaterials()
+  } catch (e) { /* 拦截器提示 */ }
+}
+
+// ── 举报（v7.44 从已下线的学习广场迁入；教师处理入口在「AI 治理」面板）──
+const reportVisible = ref(false)
+const reportMat = ref(null)
+const reportReason = ref('')
+const reporting = ref(false)
+function openReport(m) {
+  reportMat.value = m
+  reportReason.value = ''
+  reportVisible.value = true
+}
+async function submitReport() {
+  reporting.value = true
+  try {
+    const { data } = await request.post(`/api/learning/materials/${reportMat.value.id}/report`,
+      { reason: reportReason.value })
+    ElMessage.success(data.message)
+    reportVisible.value = false
+  } catch (e) { /* 409 重复举报等由拦截器提示 */ } finally { reporting.value = false }
 }
 
 function openProfile(uid) {
@@ -464,7 +532,7 @@ async function doGenerate() {
     })
     genVisible.value = false
     if (data.source === 'rule') ElMessage.warning('AI 服务暂不可用，已生成规则化框架大纲')
-    else ElMessage.success(`已生成「${KINDS[data.kind] || data.kind}」`)
+    else ElMessage.success(`已生成「${data.kind_name || KINDS[data.kind] || data.kind}」`)
     genForm.prompt = ''
     loadMaterials(); loadFolders(); loadQuota()
     viewMat.value = data.material
@@ -516,6 +584,8 @@ async function openFromQuery() {
 .mat-ops { flex-shrink: 0; }
 .view-head { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; flex-wrap: wrap; }
 .view-meta { color: #909399; font-size: 12px; flex: 1; }
+/* v7.44 举报弹窗提示（走 Element CSS 变量，暗色主题自动适配）*/
+.rp-hint { color: var(--el-text-color-secondary); font-size: 13px; margin: 0 0 10px; }
 .tip { color: #909399; font-size: 12px; margin-left: 10px; }
 .tip-block { color: #909399; font-size: 12px; line-height: 1.7; margin-top: 6px; }
 .tip-block code { background: rgba(127, 127, 127, .15); border-radius: 3px; padding: 0 4px; }

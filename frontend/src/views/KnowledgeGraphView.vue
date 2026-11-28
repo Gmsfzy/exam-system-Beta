@@ -97,7 +97,7 @@
           <div class="da-block" v-if="nodeMaterials.length">
             <div class="dq-head">我的资料（{{ nodeMaterials.length }}）</div>
             <div v-for="m in nodeMaterials.slice(0, 3)" :key="'mat' + m.id" class="da-item" @click="openNodeMaterial(m)">
-              <span class="da-kind">{{ matKindLabel(m.kind) }}</span>
+              <span class="da-kind">{{ matKindLabel(m) }}</span>
               <span class="da-title">{{ m.title }}</span>
             </div>
             <div v-if="nodeMaterials.length > 3" class="dq-more">等 {{ nodeMaterials.length }} 份，去资料库查看全部</div>
@@ -315,11 +315,9 @@ const loadingQ = ref(false)
 const nodeMaterials = ref([])
 const nodeNote = ref(null)
 const loadingAssets = ref(false)
-const MAT_KIND_NAMES = {
-  mindmap: '讲义+导图', lesson_plan: '教案', lecture: '结构化讲义', summary: '摘要',
-  quiz: '练习题集', video_script: '视频脚本', manual: '手写资料',
-}
-const matKindLabel = (k) => MAT_KIND_NAMES[k] || k
+// v7.45：形态中文名改取资料行的 kind_name（后端 material_kind_name 单一来源），
+// 原本地表与后端全名不一致，已删
+const matKindLabel = (m) => m.kind_name || m.kind
 
 const loadNodeAssets = async (kpId) => {
   loadingAssets.value = true

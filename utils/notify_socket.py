@@ -12,6 +12,8 @@
 
 因挂钩在 ORM 层，故无论走 create_notification（含 commit=True 单发与 commit=False
 批量）还是任何直接 db.session.add(Notification(...))，只要最终 commit 落库即自动推送。
+本模块 **import 即注册**（下方三个 `@event.listens_for` 装饰器就是唯一注册入口，
+app.py 顶部 `import utils.notify_socket` 完成装配），不另设 register 函数免得两处注册。
 Socket.IO 未初始化 / 无客户端 / 推送异常均静默降级（前端仍有 30s 轮询兜底）。
 """
 import logging
@@ -42,18 +44,6 @@ def _serialize(n):
         'created_at': iso_local(n.created_at),
         'time_ago': get_time_ago(n.created_at),
     }
-
-
-def register_notification_push():
-    """注册全局通知推送事件监听（幂等：重复注册前会先移除旧监听）。"""
-    # 幂等：允许在测试/重载场景重复调用而不叠加
-    for target, name, fn in (
-        (Notification, 'after_insert', _after_insert),
-        (Session, 'after_commit', _after_commit),
-        (Session, 'after_rollback', _after_rollback),
-    ):
-        if not event.contains(target, name, fn):
-            event.listen(target, name, fn)
 
 
 @event.listens_for(Notification, 'after_insert')

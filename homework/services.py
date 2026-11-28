@@ -8,6 +8,7 @@
 作业不进 ledger：此处只落 HomeworkSubmission/HomeworkAnswer，无任何积分/钱包写入。
 """
 import json
+import math
 import random
 
 from database import db
@@ -15,6 +16,7 @@ from database.models import Question, QuestionTypeEnum, User
 from utils.logger import logger
 from utils.timeutil import utcnow, iso_local, local_today
 from utils.notify import create_notification
+from utils.sys_config import cfg   # v7.45 运营参数：库值优先，本节常量降为默认值
 from homework.models import (
     Homework, HomeworkStatusEnum, HomeworkTypeEnum, HomeworkSubmission,
     HomeworkAnswer, SubmissionStatusEnum,
@@ -354,6 +356,9 @@ def sync_learning_effects(hw, sub, scope):
     qmap = {q.id: q for q in Question.query.filter(Question.id.in_(q_ids)).all()} if q_ids else {}
     wrong = []
     bucket = {}
+    # 收录线可入库覆盖（homework.wrong_sync_ratio）：一次取值给整轮用，
+    # 不能逐行 cfg——中途改配置会让同一份作业的判定前后不一致
+    sync_ratio = cfg('homework.wrong_sync_ratio', WRONG_SYNC_RATIO)
     for a in sub.answers:
         if bool(a.needs_manual_grade) != want_manual:
             continue
@@ -365,7 +370,7 @@ def sync_learning_effects(hw, sub, scope):
         if full <= 0:
             continue
         ratio = max(0.0, min(1.0, (a.effective_score or 0.0) / full))
-        if ratio < WRONG_SYNC_RATIO:
+        if ratio < sync_ratio:
             wrong.append((a.question_id, a.answer or '', q.answer or ''))
         kps = kp_ids_of_question(q.id)
         if kps:
@@ -424,23 +429,24 @@ def _award_homework_points(user_id, delta, hw, idempotency_key, memo):
 
 
 def award_homework_submit_points(hw, sub):
-    """最终提交入账：基础分 10（小组作业全组成员各一份），重交不重复。返回实发总额。"""
+    """最终提交入账：基础分默认 10（小组作业全组成员各一份），重交不重复。返回实发总额。"""
     awarded = 0
+    points = cfg('homework.submit_points', HOMEWORK_SUBMIT_POINTS)
     for uid in learning_recipients(hw, sub):
         awarded += _award_homework_points(
-            uid, HOMEWORK_SUBMIT_POINTS, hw,
+            uid, points, hw,
             f'homework-submit:{hw.id}:{uid}', f'作业提交：《{hw.title[:40]}》')
     db.session.commit()
     return awarded
 
 
 def award_homework_grade_bonus(hw, sub):
-    """批改完成后按得分率补发 0–20 分（独立幂等键，重批不重复）。返回实发总额。"""
+    """批改完成后按得分率补发 0–上限（默认 20）分（独立幂等键，重批不重复）。返回实发总额。"""
     if not sub.max_score or sub.max_score <= 0 or sub.total_score is None:
         return 0
     base = sub.score_before_penalty if sub.score_before_penalty is not None else sub.total_score
     ratio = max(0.0, min(1.0, float(base) / float(sub.max_score)))
-    bonus = int(round(HOMEWORK_GRADE_BONUS_MAX * ratio))
+    bonus = int(round(cfg('homework.grade_bonus_max', HOMEWORK_GRADE_BONUS_MAX) * ratio))
     awarded = 0
     for uid in learning_recipients(hw, sub):
         awarded += _award_homework_points(
@@ -532,6 +538,11 @@ def _class_stats(hw):
     from api.learning_engine import kp_ids_of_question
     from database.models import KnowledgePoint
 
+    # 薄弱判定线与讲评题量上限可运营调整：本函数内取一次，
+    # 否则同一份统计里前半用 0.6、后半用新值，薄弱题与薄弱知识点会不自洽
+    weak_ratio = cfg('homework.weak_ratio', WEAK_RATIO)
+    weak_limit = cfg('homework.max_weak_questions', MAX_WEAK_QUESTIONS)
+
     subs = _submitted_list(hw)
     graded = [s for s in subs if s.status == SubmissionStatusEnum.GRADED]
     roster = len(hw.hw_students)
@@ -580,7 +591,7 @@ def _class_stats(hw):
             if attempts else None,
             'correct_rate': round(sum(1 for a in rows if a.is_correct) / attempts * 100, 1)
             if attempts else None,
-            'is_weak': bool(avg_ratio_q is not None and avg_ratio_q < WEAK_RATIO),
+            'is_weak': bool(avg_ratio_q is not None and avg_ratio_q < weak_ratio),
         }
         if not QuestionTypeEnum.is_subjective(q.type):
             dist = {}
@@ -598,7 +609,7 @@ def _class_stats(hw):
 
     stats['weak_questions'] = sorted(
         [q for q in stats['questions'] if q['is_weak']],
-        key=lambda x: (x['avg_ratio'], -(x['attempts'] or 0)))[:MAX_WEAK_QUESTIONS]
+        key=lambda x: (x['avg_ratio'], -(x['attempts'] or 0)))[:weak_limit]
 
     if kp_bucket:
         kps = {k.id: k for k in KnowledgePoint.query.filter(
@@ -613,7 +624,7 @@ def _class_stats(hw):
                          'question_count': len(ratios)})
         rows.sort(key=lambda x: x['avg_ratio'])
         stats['knowledge_points'] = rows
-        stats['weak_knowledge_points'] = [r for r in rows if r['avg_ratio'] < WEAK_RATIO]
+        stats['weak_knowledge_points'] = [r for r in rows if r['avg_ratio'] < weak_ratio]
     return stats
 
 
@@ -947,6 +958,8 @@ def upsert_ai_review(hw, scope, result, created_by, submission_id=None):
 PEER_REVIEW_PER_SUBMISSION = 2   # 默认每份作业分配 2 位同学互评
 PEER_REVIEW_MAX_PER_SUBMISSION = 5
 # v5.9 互评维度（权重合计 1.0；前端按此渲染评分项并展示加权预览）
+# v7.46：降为出厂默认，登记了同名 json 参数 `homework.peer_review_dimensions`，
+# 生效值统一走下面的 `peer_dimensions()`（改权重不再需要改代码重部署）
 PEER_REVIEW_DIMENSIONS = (
     {'key': 'accuracy', 'label': '准确性', 'weight': 0.4,
      'hint': '答案/结论是否正确，论据是否可靠'},
@@ -961,9 +974,38 @@ PEER_REVIEW_DIMENSIONS = (
 PEER_REVIEW_REMIND_MINUTES = 24 * 60
 
 
+def peer_dimensions():
+    """生效的互评维度表：库值优先（教师可整表改权重甚至增删维度），否则用出厂四维。
+
+    库里存的必须是一串带 `key` + 正有限 `weight` 的对象，结构不对就整表退回出厂值：
+    评分权重坏一半（比如只认到一个维度）会比不开互评更坑——它会把加权分算成一个看不
+    懂的数，而且逐份作业重算时永远看不出错在哪里。
+    """
+    factory = [dict(d) for d in PEER_REVIEW_DIMENSIONS]
+    rows = cfg('homework.peer_review_dimensions', factory)
+    if not isinstance(rows, (list, tuple)) or not rows:
+        return factory
+    out = []
+    for d in rows:
+        if not isinstance(d, dict) or not d.get('key'):
+            return factory
+        try:
+            w = float(d.get('weight'))
+        except (TypeError, ValueError):
+            return factory
+        if not math.isfinite(w) or w <= 0:
+            return factory
+        item = dict(d)
+        item['weight'] = round(w, 4)
+        item.setdefault('label', str(item['key']))
+        item.setdefault('hint', '')
+        out.append(item)
+    return out
+
+
 def peer_review_dimensions():
     """返回维度定义的副本，供接口/前端渲染。"""
-    return [dict(d) for d in PEER_REVIEW_DIMENSIONS]
+    return [dict(d) for d in peer_dimensions()]
 
 
 def _clean_dimension_scores(scores):
@@ -971,7 +1013,7 @@ def _clean_dimension_scores(scores):
     clean = {}
     if not isinstance(scores, dict):
         return clean
-    for d in PEER_REVIEW_DIMENSIONS:
+    for d in peer_dimensions():
         v = scores.get(d['key'])
         try:
             v = float(v)
@@ -987,11 +1029,12 @@ def compute_peer_final_score(scores):
     clean = _clean_dimension_scores(scores)
     if not clean:
         return None
-    total_weight = sum(d['weight'] for d in PEER_REVIEW_DIMENSIONS if d['key'] in clean)
+    dims = peer_dimensions()
+    total_weight = sum(d['weight'] for d in dims if d['key'] in clean)
     if total_weight <= 0:
         return None
     weighted = sum(clean[d['key']] * d['weight']
-                   for d in PEER_REVIEW_DIMENSIONS if d['key'] in clean)
+                   for d in dims if d['key'] in clean)
     return round(weighted / total_weight, 2)
 
 
@@ -1024,8 +1067,23 @@ def complete_peer_review_daily_task(hw, student_id):
         logger.debug(f'[peer] 互评每日任务完成标记失败 hw={hw.id}（非关键）')
 
 
-def distribute_peer_reviews(hw, per_submission=PEER_REVIEW_PER_SUBMISSION):
+def _positive_cfg(key, fallback):
+    """运营参数取「至少为 1 的整数」：库值坏档（非数/0/负）时回退代码常量。
+
+    互评类参数一旦取到 0 不是「不算」而是「先删光待办再发 0 份」，所以必须在
+    任何写库动作之前就把坏档拦掉，不能靠调用方自己夹。
+    """
+    v = cfg(key, fallback)
+    if isinstance(v, bool) or not isinstance(v, int) or v < 1:
+        return fallback
+    return v
+
+
+def distribute_peer_reviews(hw, per_submission=None):
     """教师触发：为每份已提交作业随机分配 N 位同学互评（排除本人）。
+
+    N 不传则取运营参数 homework.peer_review_slots（默认每人 2 份），
+    上限同样走库值，教师传超上限的值会被夹住。
 
     重新分配时清空所有 pending 任务，已提交（submitted）的互评保留，
     并避免给已评过同一份作业的同学重复派单（唯一约束兜底）。
@@ -1035,19 +1093,32 @@ def distribute_peer_reviews(hw, per_submission=PEER_REVIEW_PER_SUBMISSION):
     import random
     from homework.models import HomeworkPeerReview, PeerReviewStatusEnum
 
+    slots = _positive_cfg('homework.peer_review_slots', PEER_REVIEW_PER_SUBMISSION)
+    cap = _positive_cfg('homework.peer_review_slots_max', PEER_REVIEW_MAX_PER_SUBMISSION)
+    # 份数先算完再碰数据：原先夹到 0（库值 slots_max=0）时后面的 pending 已经被删光，
+    # 却一份不发，接口还返 200「已分配」——那是比报错更糟的静默丢数据
+    if per_submission is None:
+        per_submission = slots
+    try:
+        per_submission = int(per_submission)
+    except (TypeError, ValueError):
+        per_submission = slots
+    if per_submission < 1:
+        return {'error': '互评份数至少为 1', 'created': 0,
+                'reviewers': {}, 'submitted_kept': 0}
+    per_submission = min(per_submission, cap)
+
     subs = [s for s in hw.submissions if s.status != SubmissionStatusEnum.DRAFT]
     if len(subs) < 2:
         return {'error': '至少需要 2 份已提交作业才能开展互评', 'created': 0,
                 'reviewers': {}, 'submitted_kept': 0}
-    try:
-        per_submission = min(max(int(per_submission), 1), PEER_REVIEW_MAX_PER_SUBMISSION)
-    except (TypeError, ValueError):
-        per_submission = PEER_REVIEW_PER_SUBMISSION
 
-    # 清空待互评任务（保留已提交的成果），避免重复派单堆积
-    HomeworkPeerReview.query.filter_by(
-        homework_id=hw.id, status=PeerReviewStatusEnum.PENDING).delete(
-        synchronize_session=False)
+    # 清空待互评任务（保留已提交的成果），避免重复派单堆积。
+    # 逐条 ORM 删除而不是批量 Query.delete()：实时镜像靠会话事件捕获变更，
+    # 批量删除不经过 session.deleted，会出现 PG 已删、交付镜像里还残留 pending 行。
+    for stale in HomeworkPeerReview.query.filter_by(
+            homework_id=hw.id, status=PeerReviewStatusEnum.PENDING).all():
+        db.session.delete(stale)
     db.session.expire(hw, ['peer_reviews'])
     submitted_pairs = {(r.submission_id, r.reviewer_id) for r in
                        HomeworkPeerReview.query.filter_by(
@@ -1076,9 +1147,9 @@ def distribute_peer_reviews(hw, per_submission=PEER_REVIEW_PER_SUBMISSION):
 
 
 def _dimension_average(rows):
-    """一批已提交互评的维度均分。"""
+    """一批已提交互评的维度均分（走生效维度表，库里新增的维度也能被统计到）。"""
     avg = {}
-    for d in PEER_REVIEW_DIMENSIONS:
+    for d in peer_dimensions():
         vals = []
         for r in rows:
             v = (r.scores_json or {}).get(d['key'])
@@ -1255,7 +1326,9 @@ def peer_review_deadline_tick():
         Homework.peer_review_reminded_at.is_(None)).all()
     for hw in items:
         try:
-            remind_at = hw.peer_review_deadline - timedelta(minutes=PEER_REVIEW_REMIND_MINUTES)
+            remind_at = hw.peer_review_deadline - timedelta(
+                minutes=cfg('homework.peer_review_remind_minutes',
+                            PEER_REVIEW_REMIND_MINUTES))
             if now < remind_at or now > hw.peer_review_deadline:
                 continue
             res = db.session.execute(

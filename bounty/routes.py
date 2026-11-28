@@ -207,7 +207,7 @@ def bounty_submissions(bounty_id):
 
 @bounty_bp.route('/bounties', methods=['POST'])
 def bounty_create():
-    # v7.7 权限收紧：仅教师/管理员可发布悬赏（之前普通学生也能发布，审核队列被非教学类内容占用）
+    # v7.7 权限收紧：仅教师可发布悬赏（之前普通学生也能发布，审核队列被非教学类内容占用）
     user, err = require_teacher(deny_msg='仅教师可发布悬赏', unauth_msg='未登录', unauth_status=401)
     if err:
         return err

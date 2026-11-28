@@ -216,7 +216,12 @@ def test_rebuild_apply_is_idempotent(link_ctx):
 
 
 def test_migration_head_is_single_and_expected():
-    """迁移必须是一条单链，head 落在 0058：并行分支会让 flask db upgrade 直接报错"""
+    """迁移必须是一条单链，head 落在 0061：并行分支会让 flask db upgrade 直接报错
+
+    口径：每新增一个 revision 都要把这里的期望值一起改，本用例只保证「单链 + 人是有意推进的」，
+    所以它红的时候先看是不是有人漏接 down_revision（v7.45 新增 0059/0060、
+    v7.47 新增 0061_plan_subject_major）。
+    """
     from alembic.config import Config
     from alembic.script import ScriptDirectory
     import os
@@ -224,4 +229,4 @@ def test_migration_head_is_single_and_expected():
     cfg = Config(os.path.join(root, 'migrations', 'alembic.ini'))
     cfg.set_main_option('script_location', os.path.join(root, 'migrations'))
     heads = ScriptDirectory.from_config(cfg).get_heads()
-    assert heads == ['0058_plan_framework'], heads
+    assert heads == ['0061_plan_subject_major'], heads

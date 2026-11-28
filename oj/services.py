@@ -12,10 +12,11 @@
 import tempfile
 
 from oj.adapters import get_adapter
+from utils.sys_config import cfg
 
 # 已注册语言（参考用；实际是否可评测还取决于适配器 available() 工具链就绪）
 SUPPORTED_LANGUAGES = {'python', 'java', 'javascript', 'c', 'cpp', 'asm', 'sql', 'avr'}
-MAX_CASES = 20            # 用例数上限（防单题评测过久）
+MAX_CASES = 20            # 用例数上限默认值（防单题评测过久；v7.45 起可库值覆盖）
 PER_CASE_TIMEOUT = 5.0    # 单用例超时（秒）
 
 
@@ -35,7 +36,10 @@ def grade(code, language, test_cases, per_case_timeout=PER_CASE_TIMEOUT):
     返回：{supported, verdict, passed, total, cases:[{index, status, message}]}
     """
     lang = (language or 'python').lower()
-    cases = [c for c in (test_cases or []) if isinstance(c, dict)][:MAX_CASES]
+    max_cases = cfg('oj.max_cases', MAX_CASES)
+    if not isinstance(max_cases, int) or max_cases <= 0:
+        max_cases = MAX_CASES          # 坏值不能把用例截成 0（那会全部判「无用例」）
+    cases = [c for c in (test_cases or []) if isinstance(c, dict)][:max_cases]
     adapter = get_adapter(lang)
     if adapter is None or not adapter.available() or not cases:
         return {'supported': False, 'verdict': None, 'passed': 0, 'total': len(cases), 'cases': []}

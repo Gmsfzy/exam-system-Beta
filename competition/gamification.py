@@ -39,6 +39,17 @@ TIER_COLORS = {
     '铂金': '#7fd8d8', '钻石': '#7db9f5', '星耀': '#c084fc', '王者': '#ff7a45',
 }
 
+
+def tier_color_of(tier):
+    """段位名 -> 主题色（单一事实源）。
+
+    v7.45 起所有列表行（排行榜/战队/历史赛季/学习画像）均随 `tier` 一并下发
+    `tier_color`，前端不再各自内置色表（曾有 4 份副本且缺「星耀」）。
+    未知段位返回 None，由前端回落中性色。
+    """
+    return TIER_COLORS.get(tier)
+
+
 # 无百分位要求的最高基准档（黄金）索引：排名不达标时最低也只保到这一档
 _BASELINE_IDX = max(i for i, t in enumerate(TIERS) if t[2] is None)
 

@@ -56,6 +56,16 @@ def _finalize_submission(sess):
         notify_student_result_published(sess.student_id, sess.exam_id, result.id)
     db.session.commit()
 
+    # v7.46：交卷后若本场出现待人工批改的答卷，提醒创建教师（内部按 24h 去重，
+    # 非关键路径：通知失败不能把已经成功的交卷变成 500）
+    if exam is not None:
+        try:
+            from api.notification_routes import create_manual_grade_notification
+            create_manual_grade_notification(exam)
+        except Exception:
+            db.session.rollback()
+            logger.exception("待批改提醒失败（非关键）exam_id=%s", sess.exam_id)
+
     # 异步评测：唤醒后台队列立即排空（未被唤醒也会按间隔轮询兜底）
     deferred = has_pending(sess.id)
     if deferred:

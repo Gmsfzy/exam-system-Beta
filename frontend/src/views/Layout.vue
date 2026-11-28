@@ -255,7 +255,7 @@ const checkMobile = () => {
 onMounted(() => {
   checkMobile()
   window.addEventListener('resize', checkMobile)
-  // 当前路由不属于任何分组时（如 /learning/explore），恢复上次展开的分组
+  // 当前路由不属于任何分组时（如 /learning/user/:uid 个人主页），恢复上次展开的分组
   if (!expandedGroup.value) {
     try {
       const saved = localStorage.getItem(EXPAND_STORAGE_KEY)
@@ -565,11 +565,11 @@ const iconMap = {
   Money, EditPen, Tickets, Reading, Connection, Notebook, Memo, Warning, ChatDotRound, ChatLineSquare, Message, Compass
 }
 
-// 自主学习侧边栏：原本 18 个页面平铺太长，压缩为 7 个分组 + 1 个独立入口。
-// 分组在展开态以手风琴呈现（同时只开一组），父项点击只负责展开/收起，跳转一律由子项触发；
+// 自主学习侧边栏：原本 18 个页面平铺太长，压缩为分组手风琴呈现（同时只开一组），父项点击只负责展开/收起，跳转一律由子项触发；
 // 侧边栏收起时用浮层列出子项。
 // 新增页面请归到对应分组的 children，不要再平铺回顶层。
 // v7.40 瘦身：学习首页已并入今日学习（模块导航在页面底部），学习规划向导改从学习计划页进入。
+// v7.44 整合：证书归入「学习成果」（成果 = 心得 / 论文 / 证书同一心智）；学习广场（公开资料浏览页）下线。
 const learningGroups = [
   {
     key: 'plan', label: '学习规划', icon: iconMap.Compass,
@@ -613,16 +613,10 @@ const learningGroups = [
     children: [
       { path: '/learning/insights', label: '学习心得' },
       { path: '/learning/papers', label: '学术论文' },
-    ]
-  },
-  {
-    key: 'certs', label: '证书', icon: iconMap.Medal,
-    children: [
       { path: '/learning/certificates', label: '我的证书' },
       { path: '/learning/cert-square', label: '证书广场' },
     ]
   },
-  { path: '/learning/explore', label: '学习广场', icon: iconMap.Grid },
 ]
 
 const learningMenus = {

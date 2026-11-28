@@ -229,7 +229,7 @@ class Exam(db.Model):
     anonymous_grading = db.Column(db.Boolean, nullable=False, default=False)  # 批改盲评（隐学生名）
 
     # ── v6.1 竞赛段位加分（迁移 0041，单向：竞赛→考试，只加分不免考）──
-    rank_bonus_tier = db.Column(db.String(20), nullable=True)    # 段位门槛（bronze/silver/gold/...），NULL=不启用
+    rank_bonus_tier = db.Column(db.String(20), nullable=True)    # 段位门槛（取 `competition.gamification.TIERS` 的段位名，如青铜/黄金/王者），NULL=不启用
     rank_bonus_score = db.Column(db.Float, nullable=False, default=0)  # 达段位学生的加分（0=关闭）
 
     creator = db.relationship('User', backref=db.backref('exams', cascade='all, delete-orphan'), lazy=True)
@@ -644,6 +644,10 @@ class PlanSubject(db.Model):
     category = db.Column(db.String(20), nullable=False, default='university')
     owner_id = db.Column(db.Integer, db.ForeignKey('user.id'), index=True)
     is_builtin = db.Column(db.Boolean, nullable=False, default=False, server_default='0')
+    # v7.47 主数据映射：规划仓的「学科」与教学侧的「专业」是两套目录（前者按学段/领域、
+    # 后者是行政专业），不强行合并；同名时通过这一列关联，让规划仓能显示并跳到对应专业。
+    # 可空：内置学科与不对应任何专业的学科保持无映射。
+    major_id = db.Column(db.Integer, db.ForeignKey('major.id'), index=True)
     created_at = db.Column(UTCDateTime, nullable=False, default=utcnow)
 
     __table_args__ = (
@@ -652,6 +656,7 @@ class PlanSubject(db.Model):
     )
 
     owner = db.relationship('User')
+    major = db.relationship('Major', foreign_keys=[major_id])
 
 
 class PlanTemplate(db.Model):
@@ -662,7 +667,9 @@ class PlanTemplate(db.Model):
     visibility：private 仅自己可见 / public 公开到模板市场
     category/subject_id：按学段分类 + 学科专业归档（v7.32）
     is_framework：学习架构模板——条目只写阶段/模块框架，不含具体讲义与知识点（v7.32）
-    is_builtin：系统内置框架，普通用户不可改删（v7.32）
+    is_builtin：系统内置框架（v7.32）；v7.45 起教师可直接编辑，编辑即本地化
+                   （置 False + 归该教师），学生仍只能「复制成我的」
+    seed_key：出厂内置框架锚点，启动补种按它判重（v7.45）
     """
     __tablename__ = 'plan_template'
     id = db.Column(db.Integer, primary_key=True)
@@ -682,12 +689,18 @@ class PlanTemplate(db.Model):
     owner_id = db.Column(db.Integer, db.ForeignKey('user.id'), index=True)
     created_at = db.Column(UTCDateTime, nullable=False, default=utcnow)
     updated_at = db.Column(UTCDateTime, nullable=False, default=utcnow, onupdate=utcnow)
+    # v7.45 出厂内置框架锚点：`database.init_data.PLAN_FRAMEWORK_SEEDS` 每条算一个
+    # 稳定哈希，启动补种按它判重（不再按标题）。教师编辑后置 is_builtin=False
+    # 但 seed_key 保留，既是「已本地化」的标记，也是「恢复内置」的还原锚点。
+    seed_key = db.Column(db.String(64))
 
     __table_args__ = (
         db.Index('ix_plan_tpl_visibility', 'visibility'),
         db.Index('ix_plan_tpl_major', 'major_id'),
         db.Index('ix_plan_tpl_category', 'category'),
         db.Index('ix_plan_tpl_subject', 'subject_id'),
+        # 一个出厂种子最多对应一现行（NULL 不参与唯一冲突，用户自建模板不受影响）
+        db.Index('ux_plan_tpl_seed_key', 'seed_key', unique=True),
     )
 
     owner = db.relationship('User')
@@ -1570,20 +1583,20 @@ class CommunityPost(db.Model):
     def to_dict(self, viewer=None):
         """序列化帖子。viewer=当前登录用户（用于匿名脱敏权限判断）。"""
         is_author = viewer is not None and viewer.id == self.author_id
-        is_teacher_or_admin = viewer is not None and viewer.role in ('teacher', 'admin')
+        is_teacher_role = viewer is not None and viewer.role == 'teacher'
 
         display_username = None
         display_anon = None
         if self.is_anonymous:
             display_anon = f'匿名#{self.anon_index or "?"}'
-            if is_teacher_or_admin:
-                # 老师/管理员可看真实身份（额外字段，仅前端有权限时渲染）
+            if is_teacher_role:
+                # 教师可看真实身份（额外字段，仅前端有权限时渲染）
                 display_username = self.author.username
         else:
             display_username = self.author.username if self.author else '未知用户'
 
-        # 举报折叠：仅作者本人 / 老师 / 管理员可看被折叠内容
-        can_view_content = (not self.hidden) or is_author or is_teacher_or_admin
+        # 举报折叠：仅作者本人 / 帖子作者 / 教师可看被折叠内容
+        can_view_content = (not self.hidden) or is_author or is_teacher_role
         content = self.content if can_view_content else '该内容因多次举报已被折叠'
 
         return {
@@ -1652,18 +1665,18 @@ class CommunityComment(db.Model):
         is_post_author = False
         if viewer and self.post and self.post.author_id == viewer.id:
             is_post_author = True
-        is_teacher_or_admin = viewer is not None and viewer.role in ('teacher', 'admin')
+        is_teacher_role = viewer is not None and viewer.role == 'teacher'
 
         display_username = None
         display_anon = None
         if self.is_anonymous:
             display_anon = f'匿名#{self.anon_index or "?"}'
-            if is_teacher_or_admin:
+            if is_teacher_role:
                 display_username = self.author.username
         else:
             display_username = self.author.username if self.author else '未知用户'
 
-        can_view_content = (not self.hidden) or is_author or is_post_author or is_teacher_or_admin
+        can_view_content = (not self.hidden) or is_author or is_post_author or is_teacher_role
         content = self.content if can_view_content else '该评论因多次举报已被折叠'
 
         return {
@@ -1848,7 +1861,7 @@ class CommunityNotification(db.Model):
 
 
 class CommunityReport(db.Model):
-    """举报记录：帖子 / 评论均适用，管理员审核后置 handled/dismissed。"""
+    """举报记录：帖子 / 评论均适用，教师审核后置 handled/dismissed。"""
     __tablename__ = 'community_report'
 
     id = db.Column(db.Integer, primary_key=True)
@@ -1992,18 +2005,18 @@ class CommunityMoment(db.Model):
     def to_dict(self, viewer=None):
         """序列化动态（viewer 用于匿名/折叠权限判断）。"""
         is_author = viewer is not None and viewer.id == self.author_id
-        is_teacher_or_admin = viewer is not None and viewer.role in ('teacher', 'admin')
+        is_teacher_role = viewer is not None and viewer.role == 'teacher'
 
         display_username = None
         display_anon = None
         if self.is_anonymous:
             display_anon = f'匿名#{self.anon_index or "?"}'
-            if is_teacher_or_admin:
+            if is_teacher_role:
                 display_username = self.author.username
         else:
             display_username = self.author.username if self.author else '未知用户'
 
-        can_view_content = (not self.hidden) or is_author or is_teacher_or_admin
+        can_view_content = (not self.hidden) or is_author or is_teacher_role
         content = self.content if can_view_content else '该内容因多次举报已被折叠'
         long_body = self.long_body if can_view_content else None
 
@@ -2067,18 +2080,18 @@ class CommunityMomentComment(db.Model):
     def to_dict(self, viewer=None):
         is_author = viewer is not None and viewer.id == self.author_id
         is_moment_author = bool(viewer and self.moment and self.moment.author_id == viewer.id)
-        is_teacher_or_admin = viewer is not None and viewer.role in ('teacher', 'admin')
+        is_teacher_role = viewer is not None and viewer.role == 'teacher'
 
         display_username = None
         display_anon = None
         if self.is_anonymous:
             display_anon = f'匿名#{self.anon_index or "?"}'
-            if is_teacher_or_admin:
+            if is_teacher_role:
                 display_username = self.author.username
         else:
             display_username = self.author.username if self.author else '未知用户'
 
-        can_view_content = (not self.hidden) or is_author or is_moment_author or is_teacher_or_admin
+        can_view_content = (not self.hidden) or is_author or is_moment_author or is_teacher_role
         content = self.content if can_view_content else '该评论因多次举报已被折叠'
 
         return {
@@ -2415,3 +2428,36 @@ class NotebookCell(db.Model):
             'outputs': self.outputs or [], 'exec_count': self.exec_count,
             'last_run_at': self.last_run_at.isoformat() if self.last_run_at else None,
         }
+
+
+class SysConfig(db.Model):
+    """v7.45 运营参数覆盖表：代码常量降级为默认值，库里这行才是生效值。
+
+    key：参数名（模块.参数，如 homework.peer_review_slots），主键——一个参数只允许一行；
+    value：文本承载 + value_type 标注，读侧统一走 utils/sys_config.cfg() 转换；
+           转换失败（手抖写了个非数字）回退代码默认而不抛，避免一行坏值打断发积分；
+    scope/owner_id：预留位。本轮只落 global；将来做「按用户/按赛季」覆盖时另设
+           组合唯一约束，不拿主键硬塞（主键即 key 会让同名参数无法多档共存）；
+    updated_by / description：谁在管理页上改的、这行是干什么的——出了事能追。
+
+    登记口径：能被页面调的参数必须在 utils/sys_config.CONFIG_DEFAULTS 登记且真的接了
+    cfg()，否则就是「显示一个没生效的数」的静默失效（有护栏用例钉住）。"""
+    __tablename__ = 'sys_config'
+
+    key = db.Column(db.String(96), primary_key=True)
+    value = db.Column(db.Text, nullable=False)
+    value_type = db.Column(db.String(10), nullable=False, default='str',
+                           server_default='str')      # str/int/float/bool/json
+    scope = db.Column(db.String(16), nullable=False, default='global',
+                      server_default='global')        # global/user/season
+    owner_id = db.Column(db.Integer, db.ForeignKey('user.id'), index=True)
+    description = db.Column(db.String(200))
+    updated_at = db.Column(UTCDateTime, nullable=False, default=utcnow, onupdate=utcnow)
+    updated_by = db.Column(db.Integer, db.ForeignKey('user.id'))
+
+    __table_args__ = (
+        db.CheckConstraint("value_type IN ('str', 'int', 'float', 'bool', 'json')",
+                           name='_sysconfig_type_ck'),
+        db.CheckConstraint("scope IN ('global', 'user', 'season')",
+                           name='_sysconfig_scope_ck'),
+    )

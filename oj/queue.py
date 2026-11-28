@@ -192,19 +192,6 @@ def process_once(limit=BATCH_LIMIT):
     return done
 
 
-def drain_session(session_id):
-    """立即同步排空某会话的 pending（测试/教师端「催评测」用；正常路径靠后台线程）。"""
-    from database import db
-    from database.models import Answer
-    ids = [row[0] for row in db.session.query(Answer.id).filter(
-        Answer.session_id == session_id, Answer.oj_status == PENDING).order_by(Answer.id).all()]
-    n = 0
-    for aid in ids:
-        if _process(aid):
-            n += 1
-    return n
-
-
 def pending_info(session_id):
     """会话异步评测状态摘要（轮询端点用）：{pending, items:[{answer_id,question_id,status,verdict,score}]}"""
     from database import db

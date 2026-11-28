@@ -119,7 +119,7 @@
           :closable="false"
           show-icon
           class="fold-alert"
-          :title="post.can_view_content ? '该帖子因多次举报已被折叠，你是作者或管理员，可查看原文' : '该内容因多次举报已被折叠'"
+          :title="post.can_view_content ? '该帖子因多次举报已被折叠，你是作者或教师，可查看原文' : '该内容因多次举报已被折叠'"
         />
 
         <!-- 正文 -->
@@ -362,7 +362,7 @@
 
       <!-- 举报弹窗 -->
       <el-dialog v-model="reportVisible" title="举报内容" width="440px">
-        <p class="report-hint">请简要说明举报理由，提交后管理员会尽快处理。</p>
+        <p class="report-hint">请简要说明举报理由，提交后教师会尽快处理。</p>
         <el-input
           v-model="reportForm.reason"
           type="textarea"
@@ -490,11 +490,11 @@ const displayCommentAuthor = (c) => {
 
 const showRealUsername = (p) => {
   if (!p?.is_anonymous) return false
-  return currentRole.value === 'teacher' || currentRole.value === 'admin'
+  return currentRole.value === 'teacher'
 }
 const showRealUsernameForComment = (c) => {
   if (!c?.is_anonymous) return false
-  return currentRole.value === 'teacher' || currentRole.value === 'admin'
+  return currentRole.value === 'teacher'
 }
 
 // 编辑/删除权限
@@ -503,16 +503,14 @@ const canDeletePost = computed(() => {
   if (!post.value) return false
   return (
     post.value.is_author ||
-    currentRole.value === 'teacher' ||
-    currentRole.value === 'admin'
+    currentRole.value === 'teacher'
   )
 })
 const canResolve = computed(() => {
   if (!post.value) return false
   return (
     post.value.is_author ||
-    currentRole.value === 'teacher' ||
-    currentRole.value === 'admin'
+    currentRole.value === 'teacher'
   )
 })
 
@@ -520,8 +518,7 @@ const canDeleteComment = (c) => {
   if (!c) return false
   return (
     c.author_id === currentUserId.value ||
-    currentRole.value === 'teacher' ||
-    currentRole.value === 'admin'
+    currentRole.value === 'teacher'
   )
 }
 
@@ -825,7 +822,7 @@ const submitReport = async () => {
       reason: reportForm.reason.trim(),
     })
     reportVisible.value = false
-    ElMessage.success('举报已提交，管理员会尽快处理')
+    ElMessage.success('举报已提交，教师会尽快处理')
     if (reportForm.targetType === 'post') load()
   } catch (e) {
     // request 拦截器已提示

@@ -16,9 +16,10 @@ import uuid
 from flask import Blueprint, Response, jsonify, request, send_from_directory
 
 from database import db
-from database.models import Question, User, Course
+from database.models import Question, User   # 课程存在性/归属校验收敛到 utils.catalog_scope
 from utils.logger import logger
 from utils.permissions import require_teacher, require_login
+from utils.catalog_scope import normalize_scope
 from utils.security import limiter
 from utils.timeutil import utcnow, iso_local, parse_dt
 from utils.notify import create_notification
@@ -154,19 +155,13 @@ def _apply_common_fields(hw, data):
         hw.title = title[:200]
     if 'description' in data:
         hw.description = str(data.get('description') or '')[:20000]
-    # v5.21 课程归属（可空，成绩册聚合用）
+    # v5.21 课程归属（可空，成绩册聚合用）；v7.47 起走统一的三级级联校验
     if 'course_id' in data:
-        cid = data.get('course_id')
-        if cid in (None, ''):
-            hw.course_id = None
-        else:
-            try:
-                cid = int(cid)
-            except (TypeError, ValueError):
-                return 'course_id 须为整数或留空'
-            if not db.session.get(Course, cid):
-                return '所选课程不存在'
-            hw.course_id = cid
+        try:
+            scope = normalize_scope(None, data.get('course_id'), None)
+        except ValueError as e:
+            return str(e)
+        hw.course_id = scope['course_id']
     for flag in ('allow_late', 'allow_resubmit', 'allow_revision'):
         if flag in data:
             setattr(hw, flag, bool(data[flag]))
@@ -909,12 +904,18 @@ def api_random_questions():
     except (TypeError, ValueError):
         count = 5
     exclude = {int(x) for x in request.args.getlist('exclude') if str(x).isdigit()}
+    # v7.47 主数据互通：三级选择走统一校验（课程必须属于所选专业、章节必须属于所选课程），
+    # 取题时只用最具体的一级，避免脏数据下三级叠加把题库滤空
+    try:
+        scope = normalize_scope(request.args.get('major_id'), request.args.get('course_id'),
+                                request.args.get('chapter_id'))
+    except ValueError as e:
+        return jsonify({'message': str(e)}), 400
     q = Question.query
-    for arg, field in (('major_id', 'major_id'), ('course_id', 'course_id'),
-                       ('chapter_id', 'chapter_id')):
-        val = request.args.get(arg)
-        if val not in (None, '') and str(val).isdigit():
-            q = q.filter(getattr(Question, field) == int(val))
+    for field in ('chapter_id', 'course_id', 'major_id'):
+        if scope[field]:
+            q = q.filter(getattr(Question, field) == scope[field])
+            break
     for arg, field in (('difficulty', 'difficulty'), ('qtype', 'type')):
         val = request.args.get(arg)
         if val not in (None, ''):
@@ -2214,7 +2215,9 @@ def api_peer_distribute(hw_id):
     if hw.status == HomeworkStatusEnum.DRAFT:
         return jsonify({'message': '请先发布作业再发起互评'}), 400
     data = request.get_json(silent=True) or {}
-    result = distribute_peer_reviews(hw, data.get('per_submission', 2))
+    # 不传才等于「用运营参数」：写成 data.get('per_submission', 2) 会永远传一个数过去，
+    # 服务层的 cfg('homework.peer_review_slots') 就从来没生效过（管理页改了也是假开关）
+    result = distribute_peer_reviews(hw, data.get('per_submission'))
     if result.get('error'):
         db.session.rollback()
         return jsonify({'message': result['error']}), 400

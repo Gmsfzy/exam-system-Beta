@@ -173,7 +173,7 @@
         </el-form-item>
         <el-form-item label="所属课程">
           <el-select v-model="createForm.course_id" clearable filterable placeholder="不关联（仅成绩册需要）" style="width: 240px">
-            <el-option v-for="cs in courses" :key="cs.id" :label="cs.name" :value="cs.id" />
+            <el-option v-for="cs in courses" :key="cs.id" :label="courseLabel(cs)" :value="cs.id" />
           </el-select>
         </el-form-item>
       </el-form>
@@ -188,8 +188,20 @@
         <el-row :gutter="20">
           <el-col :span="12">
             <el-form-item label="选择专业">
-              <el-select v-model="smartForm.major_id" placeholder="全部专业" clearable style="width: 100%">
-                <el-option v-for="m in majors" :key="m.id" :label="m.name" :value="m.id" />
+              <el-select v-model="smartForm.major_id" placeholder="全部专业" clearable style="width: 100%"
+                         @change="onSmartMajorChange">
+                <template #header>
+                  <div v-if="majorSelfAll.length" style="padding: 4px 12px; font-size: 12px; color: #909399; cursor: pointer;"
+                       @click.stop="majorExpanded = !majorExpanded">
+                    {{ majorExpanded ? '▾ 收起自由学习空间' : '▸ 展开自由学习空间（' + majorSelfAll.length + '）' }}
+                  </div>
+                </template>
+                <el-option-group label="专业课程">
+                  <el-option v-for="m in majorReal" :key="m.id" :label="m.name" :value="m.id" />
+                </el-option-group>
+                <el-option-group v-if="majorSelfShown.length" :label="SELF_LEARN_GROUP_LABEL(majorSelfAll.length)">
+                  <el-option v-for="m in majorSelfShown" :key="m.id" :label="m.name" :value="m.id" />
+                </el-option-group>
               </el-select>
             </el-form-item>
           </el-col>
@@ -200,6 +212,24 @@
                 <el-option label="手动输入" value="manual" />
                 <el-option label="AI生成" value="ai" />
                 <el-option label="历年真题" value="past_exam" />
+              </el-select>
+            </el-form-item>
+          </el-col>
+        </el-row>
+        <el-row :gutter="20">
+          <el-col :span="12">
+            <el-form-item label="限定课程">
+              <el-select v-model="smartForm.course_id" placeholder="不限（按专业抽题）" clearable filterable
+                         style="width: 100%" @change="onSmartCourseChange">
+                <el-option v-for="cs in smartCourses" :key="cs.id" :label="courseLabel(cs)" :value="cs.id" />
+              </el-select>
+            </el-form-item>
+          </el-col>
+          <el-col :span="12">
+            <el-form-item label="限定章节">
+              <el-select v-model="smartForm.chapter_id" placeholder="不限（按课程抽题）" clearable
+                         style="width: 100%">
+                <el-option v-for="ch in smartChapters" :key="ch.id" :label="ch.name" :value="ch.id" />
               </el-select>
             </el-form-item>
           </el-col>
@@ -450,7 +480,7 @@
               @change="loadAllStudents"
               style="width: 100%; margin-bottom: 10px"
             >
-              <el-option v-for="c in courses" :key="c.id" :label="c.name" :value="c.id" />
+              <el-option v-for="c in courses" :key="c.id" :label="courseLabel(c)" :value="c.id" />
             </el-select>
             <el-input
               v-model="studentSearchText"
@@ -524,6 +554,7 @@ import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Plus, Search, MoreFilled, Calendar, Clock, Document, Star, Bell, User, Delete } from '@element-plus/icons-vue'
 import request from '../utils/request'
+import { useCatalogGroups, isSelfLearnItem, SELF_LEARN_GROUP_LABEL } from '../utils/catalog'
 
 const router = useRouter()
 
@@ -559,9 +590,12 @@ const createForm = ref({
   course_id: null
 })
 const courses = ref([])
+const courseLabel = (c) => (isSelfLearnItem(c) ? `${c.name}（自由学习）` : c.name)
 
 const smartForm = ref({
   major_id: '',
+  course_id: '',
+  chapter_id: '',
   source_filter: 'all',
   total_questions: 10,
   type_single_choice: '',
@@ -576,6 +610,33 @@ const smartForm = ref({
   diff_medium: 50,
   diff_hard: 20
 })
+
+// v7.47 主数据跨模块互通：专业/课程列表已含自我学习容器的项（origin=self_learn），
+// 真实专业在上、容器专业默认收起可展开（下拉头部切换）。
+const { realItems: majorReal, selfLearnItems: majorSelfAll,
+        shownSelfItems: majorSelfShown, showSelfLearn: majorExpanded } =
+  useCatalogGroups(majors, { keepId: () => smartForm.value.major_id })
+
+// v7.47 主数据互通：组卷范围按「专业→课程→章节」逐级收窄，后端会校验三级归属，
+// 所以换专业时必须清掉下级选择，否则会把不一致组合发过去。
+const smartChapters = ref([])
+const smartCourses = computed(() => {
+  if (!smartForm.value.major_id) return courses.value
+  return courses.value.filter(c => c.major_id === smartForm.value.major_id)
+})
+const onSmartMajorChange = () => {
+  smartForm.value.course_id = ''
+  smartForm.value.chapter_id = ''
+  smartChapters.value = []
+}
+const onSmartCourseChange = async (id) => {
+  smartForm.value.chapter_id = ''
+  if (!id) { smartChapters.value = []; return }
+  try {
+    const res = await request.get('/api/chapters', { params: { course_id: id } })
+    smartChapters.value = Array.isArray(res.data) ? res.data : []
+  } catch (e) { smartChapters.value = [] }
+}
 
 const statusLabels = {
   draft: '草稿',

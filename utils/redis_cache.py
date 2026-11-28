@@ -273,6 +273,8 @@ class CacheKey:
 
     NOTIFICATIONS = "notifications"
 
+    SYS_CONFIG = "sys_config"          # v7.45 运营参数覆盖（写时整片失效）
+
     def questions_key(major_id=None, course_id=None, q_type=None):
         parts = [CacheKey.QUESTIONS]
         if major_id:

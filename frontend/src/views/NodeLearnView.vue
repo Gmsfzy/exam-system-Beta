@@ -53,7 +53,7 @@
               <div class="resource-icon mat"><el-icon :size="18"><Document /></el-icon></div>
               <div class="resource-body">
                 <span class="resource-title">{{ m.title }}</span>
-                <span class="resource-type">{{ matKindLabel(m.kind) }} · {{ m.source === 'ai' ? 'AI 生成' : '手写' }}</span>
+                <span class="resource-type">{{ matKindLabel(m) }} · {{ m.source === 'ai' ? 'AI 生成' : '手写' }}</span>
               </div>
               <el-button size="small" text type="primary" @click.stop="openMaterial(m)">打开 →</el-button>
             </div>
@@ -443,11 +443,9 @@ const loadResources = async () => {
 
 // v7.43 方案 A1：真资料在 study_material（旧 learning_resource 全库 0 行，节点页因此永远空）。
 // 复用资料库列表端点新增的 knowledge_point_id 过滤，只列本人 active 资料。
-const MAT_KIND_NAMES = {
-  mindmap: '讲义+导图', lesson_plan: '教案', lecture: '结构化讲义', summary: '摘要',
-  quiz: '练习题集', video_script: '视频脚本', manual: '手写资料',
-}
-const matKindLabel = (k) => MAT_KIND_NAMES[k] || k
+// v7.45：形态中文名改取资料行的 kind_name（后端 material_kind_name 单一来源），
+// 原本地表与后端全名不一致，已删
+const matKindLabel = (m) => m.kind_name || m.kind
 
 const loadMyMaterials = async () => {
   const kpId = node.value?.knowledge_point_id

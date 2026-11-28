@@ -33,7 +33,7 @@
         <div v-for="m in profile.materials" :key="m.id" class="uh-card-item">
           <div class="uh-m-title" @click="openView(m)">
             {{ m.title }}
-            <el-tag size="small" effect="plain">{{ KINDS[m.kind] || m.kind }}</el-tag>
+            <el-tag size="small" effect="plain">{{ m.kind_name || m.kind }}</el-tag>
           </div>
           <div class="uh-m-excerpt" @click="openView(m)">{{ m.excerpt || '（无正文）' }}</div>
           <div class="uh-m-meta">
@@ -123,7 +123,8 @@ const auth = useAuthStore()
 const route = useRoute()
 const router = useRouter()
 const myId = auth.user?.id
-const KINDS = { video_script: '视频脚本', mindmap: '思维导图', lesson_plan: '教案', lecture: '讲解稿', summary: '总结要点', quiz: '自测题组', manual: '手写' }
+// v7.45：资料形态名改取接口下发的 kind_name（后端 material_kind_name 单一来源），
+// 原本地短名表（「总结要点 / 自测题组 / 手写」）与其余页面不同源，已删
 const KINDS_CERT = { system: '系统结业', module: '跨模块', social: '社会第三方' }
 const SECTIONS = { gains: '学习感悟与收获', summary: '我的心得与总结', reflection: '反思创造' }
 

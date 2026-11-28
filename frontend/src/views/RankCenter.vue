@@ -90,7 +90,7 @@
           </el-table-column>
           <el-table-column label="段位" width="90" align="center">
             <template #default="{ row }">
-              <span class="tier-mini" :style="{ color: tierColor(row.tier) }">{{ row.tier }}</span>
+              <span class="tier-mini" :style="{ color: tierColor(row) }">{{ row.tier }}</span>
             </template>
           </el-table-column>
           <el-table-column prop="points" label="积分" width="90" align="center" />
@@ -116,7 +116,7 @@
           </el-table-column>
           <el-table-column label="段位" width="90" align="center">
             <template #default="{ row }">
-              <span class="tier-mini" :style="{ color: tierColor(row.tier) }">{{ row.tier }}</span>
+              <span class="tier-mini" :style="{ color: tierColor(row) }">{{ row.tier }}</span>
             </template>
           </el-table-column>
           <el-table-column prop="points" label="赛季积分" width="100" align="center" />
@@ -153,10 +153,6 @@ import request from '../utils/request'
 ChartJS.register(LinearScale, CategoryScale, PointElement, LineElement, Filler, Tooltip, Legend)
 
 const router = useRouter()
-const TIER_COLORS = {
-  青铜: '#b08d57', 白银: '#a8b4c4', 黄金: '#f0c14b',
-  铂金: '#7fd8d8', 钻石: '#7db9f5', 星耀: '#c084fc', 王者: '#ff7a45',
-}
 
 const me = ref({ season: '', tier_progress: {}, stats: {}, total_players: 0, arena: null })
 const currentSeasonLabel = ref('')
@@ -210,7 +206,8 @@ const historyOptions = {
   plugins: { legend: { display: true, labels: { boxWidth: 12 } } },
 }
 
-const tierColor = (t) => TIER_COLORS[t] || 'inherit'
+// 段位色单一来源：后端 gamification.TIER_COLORS 随行下发 tier_color，前端不再内置色表
+const tierColor = (row) => row.tier_color || 'inherit'
 
 const rankClass = (rank) => (rank === 1 ? 'gold' : rank === 2 ? 'silver' : rank === 3 ? 'bronze' : '')
 

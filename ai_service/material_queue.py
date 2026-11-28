@@ -22,9 +22,10 @@ import threading
 import uuid
 
 from utils.logger import logger
+from utils.sys_config import cfg
 
-MAX_ATTEMPTS = 3          # 单份文档最多生成次数，超限置 failed 终态
-BATCH_LIMIT = 20          # 单轮最多处理条数（一轮吃满一批 8 条还有余量）
+MAX_ATTEMPTS = 3          # 单份文档最多生成次数（默认），超限置 failed 终态
+BATCH_LIMIT = 20          # 单轮最多处理条数（默认；一轮吃满一批 8 条还有余量）
 DEFAULT_KIND = 'mindmap'  # 讲义+思维导图合一：一份文档同时给正文与导图
 
 _wake = threading.Event()
@@ -257,7 +258,10 @@ def _bump_retry(job_id, reason):
         return
     job.attempts = (job.attempts or 0) + 1
     job.error = (reason or '')[:200]
-    job.status = FAILED if job.attempts >= MAX_ATTEMPTS else PENDING
+    limit_attempts = cfg('material.max_attempts', MAX_ATTEMPTS)
+    if not isinstance(limit_attempts, int) or limit_attempts < 1:
+        limit_attempts = MAX_ATTEMPTS
+    job.status = FAILED if job.attempts >= limit_attempts else PENDING
     db.session.commit()
 
 
@@ -290,13 +294,22 @@ def _notify_batch(batch_id):
         logger.exception('[material-queue] 批量完成通知失败 batch_id=%s', batch_id)
 
 
-def process_once(limit=BATCH_LIMIT):
+def process_once(limit=None):
     """排空一轮队列（在 app_context 内调用）。返回处理条数。
+
+    limit 不传则取运营参数 material.batch_limit；调用方显式传的（如
+    drain_once 的 200、测试的 2）优先，不然会绕过调用方的意图。
 
     轮次开头复位残留 running（上次崩溃/重启遗留），抢占保证不双生成；
     额度阻塞时提前收轮，避免无意义地逐条空转 AI 门禁查询。"""
     from database import db
     from database.models import MaterialGenJob
+    if limit is None:
+        # 不传才取运营参数；取到坏值（0/负/非整数）回退常量 —— 上限 0 会把队列
+        # 变成「看着在轮询、一份也不生成」的静默失效，比报错更难查
+        limit = cfg('material.batch_limit', BATCH_LIMIT)
+        if not isinstance(limit, int) or isinstance(limit, bool) or limit <= 0:
+            limit = BATCH_LIMIT
     db.session.query(MaterialGenJob).filter(MaterialGenJob.status == RUNNING).update(
         {MaterialGenJob.status: PENDING}, synchronize_session=False)
     db.session.commit()

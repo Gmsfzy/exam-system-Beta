@@ -70,7 +70,7 @@
                 </span>
                 <ul v-if="isExpanded(kp)" class="kp-mats-list">
                   <li v-for="m in kp.materials" :key="m.id" @click="openMaterial(m)">
-                    <em class="mat-kind">{{ KINDS[m.kind] || m.kind }}</em>
+                    <em class="mat-kind">{{ m.kind_name || m.kind }}</em>
                     <span class="mat-title" :title="m.title">{{ m.title }}</span>
                   </li>
                   <li v-if="kp.material_count > (kp.materials || []).length" class="kp-mats-more"
@@ -136,7 +136,7 @@
     <!-- 文档预览：就地读完整内容，与资料库同一个渲染器 -->
     <el-dialog v-model="matVisible" :title="mat?.title" width="760px" top="6vh" destroy-on-close>
       <div v-if="mat" class="mat-head">
-        <el-tag size="small" effect="plain">{{ KINDS[mat.kind] || mat.kind }}</el-tag>
+        <el-tag size="small" effect="plain">{{ mat.kind_name || mat.kind }}</el-tag>
         <span class="mat-head-meta">{{ mat.updated_at ? '更新于 ' + mat.updated_at.slice(0, 10) : '' }}</span>
         <el-button size="small" text type="primary" @click="matVisible = false">收起</el-button>
       </div>
@@ -155,7 +155,7 @@ import request from '../utils/request'
 import KnowledgeGraph from '../components/KnowledgeGraph.vue'
 import MdView from '../components/MdView.vue'
 
-const KINDS = { video_script: '视频脚本', mindmap: '思维导图', lesson_plan: '教案', lecture: '讲解稿', summary: '总结要点', quiz: '自测题组', manual: '手写' }
+// v7.45：资料形态名改取接口下发的 kind_name（后端 material_kind_name 单一来源），原本地短名表已删
 
 const loading = ref(false)
 const mode = ref('list')

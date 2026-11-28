@@ -39,6 +39,14 @@
         <el-input-number v-model="editForm.duration" :min="5" :max="480" />
         <span style="margin-left: 8px">分钟</span>
       </el-form-item>
+      <!-- v7.47 主数据互通：归属课程可直接在编辑页补选（自我学习建的课程也在这里可见） -->
+      <el-form-item label="所属课程">
+        <el-select v-model="editForm.course_id" clearable filterable style="width: 260px"
+                   placeholder="不关联（仅成绩册需要）">
+          <el-option v-for="cs in courses" :key="cs.id" :label="courseLabel(cs)" :value="cs.id" />
+        </el-select>
+        <span style="margin-left: 10px; color: #94a3b8; font-size: 13px">挂课后该考试计入课程成绩册的加权总评</span>
+      </el-form-item>
 
       <el-divider>考务设置</el-divider>
       <el-form-item label="作答次数">
@@ -177,6 +185,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { ArrowLeft, Key, Link, Grid, DocumentCopy } from '@element-plus/icons-vue'
 import request from '../utils/request'
+import { isSelfLearnItem } from '../utils/catalog'
 
 const route = useRoute()
 const router = useRouter()
@@ -187,6 +196,7 @@ const editForm = ref({
   start_time: null,
   end_time: null,
   duration: 60,
+  course_id: null,
   // v4.3 考务设置
   max_attempts: 1,
   score_strategy: 'last',
@@ -203,6 +213,16 @@ const editForm = ref({
 
 const tierOptions = ['青铜', '白银', '黄金', '铂金', '钻石', '星耀', '王者']
 
+// 课程列表（含自我学习同步过来的课程，origin=self_learn 只加后缀标注）
+const courses = ref([])
+const courseLabel = (c) => (isSelfLearnItem(c) ? `${c.name}（自由学习）` : c.name)
+const loadCourses = async () => {
+  try {
+    const res = await request.get('/api/courses')
+    courses.value = Array.isArray(res.data) ? res.data : []
+  } catch (e) { courses.value = [] }
+}
+
 const inviteFlags = reactive({
   generate_code: false,
   generate_url: false,
@@ -216,7 +236,7 @@ const invitationData = reactive({
 })
 
 onMounted(async () => {
-  await loadExam()
+  await Promise.all([loadExam(), loadCourses()])
 })
 
 const loadExam = async () => {
@@ -230,6 +250,7 @@ const loadExam = async () => {
       start_time: exam.start_time ? new Date(exam.start_time) : '',
       end_time: exam.end_time ? new Date(exam.end_time) : '',
       duration: exam.duration,
+      course_id: exam.course_id ?? null,
       max_attempts: exam.max_attempts ?? 1,
       score_strategy: exam.score_strategy || 'last',
       paper_mode: exam.paper_mode || 'unified',
@@ -325,6 +346,7 @@ const saveExam = async () => {
       start_time: editForm.value.start_time.toISOString(),
       end_time: editForm.value.end_time.toISOString(),
       duration: editForm.value.duration,
+      course_id: editForm.value.course_id || null,
       max_attempts: editForm.value.max_attempts,
       score_strategy: editForm.value.score_strategy,
       paper_mode: editForm.value.paper_mode,

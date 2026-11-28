@@ -1,5 +1,5 @@
 from flask import Blueprint, request, jsonify
-from database.models import User
+from database.models import User, RoleEnum
 from database import db
 from config import Config
 from utils.logger import logger
@@ -15,7 +15,9 @@ api_auth_bp = Blueprint('api_auth', __name__)
 _USERNAME_MIN, _USERNAME_MAX = 2, 20
 _PASSWORD_MIN = 6
 _EMAIL_MAX = 120
-_ROLE_ALLOWED = frozenset(('student', 'teacher', 'admin'))
+# v7.45 收拢：RoleEnum 只有 teacher/student/bot，不存在 admin 角色（旧白名单会让人
+# 自助注册出一个「能过社区管理门但 is_teacher() 为 False」的幽灵角色，两套口径互相矛盾）
+_ROLE_ALLOWED = frozenset((RoleEnum.STUDENT, RoleEnum.TEACHER))
 
 
 def generate_token(user):
@@ -40,6 +42,13 @@ def api_login():
     if not username or not password:
         return jsonify({'message': '用户名和密码不能为空'}), 400
     user = User.query.filter_by(username=username).first()
+    # v7.46：系统账号（role=bot）永不发 token。它只由服务端代打、从不需要登录，
+    # 而旧版把它的占位口令写死在 `database/init_data.py` 里（仓库公开=凭证公开），
+    # 不在这里按角色拒掉，那条口令就是一个能用的后门。报错文案与密码错误一致，
+    # 不给「该账号存在」探测面；且放在 check_password 之前，不白跑一次 bcrypt。
+    if user and user.role not in _ROLE_ALLOWED:
+        logger.warning('非人类角色账号登录被拒 user_id=%s role=%s', user.id, user.role)
+        return jsonify({'message': '用户名或密码错误'}), 401
     if user and user.check_password(password):
         token = generate_token(user)
         logger.info(f"User {user.id} ({username}) logged in via API")
@@ -58,7 +67,7 @@ def api_register():
     data = request.get_json()
     username = (data.get('username') or '').strip()
     password = data.get('password') or ''
-    # 开发阶段保留自选角色（测试需要）；上线前必须收紧为强制 student 或管理员审批，否则可自助提权教师
+    # 开发阶段保留自选角色（测试需要）；上线前必须收紧为强制 student 或教师审批，否则可自助提权教师
     role = (data.get('role') or 'student').strip().lower()
     email = (data.get('email') or '').strip() or None
 
@@ -72,7 +81,7 @@ def api_register():
     if len(password) < _PASSWORD_MIN:
         return jsonify({'message': f'密码至少 {_PASSWORD_MIN} 位'}), 400
     if role not in _ROLE_ALLOWED:
-        return jsonify({'message': '角色非法（仅支持 student/teacher/admin）'}), 400
+        return jsonify({'message': '角色非法（仅支持 student/teacher）'}), 400
     if email:
         if len(email) > _EMAIL_MAX:
             return jsonify({'message': f'邮箱长度不能超过 {_EMAIL_MAX} 字符'}), 400

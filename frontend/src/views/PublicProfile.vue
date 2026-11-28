@@ -71,7 +71,7 @@
         <el-table-column prop="rank" label="名次" width="90" align="center" />
         <el-table-column label="段位" width="90" align="center">
           <template #default="{ row }">
-            <span class="tier-mini" :style="{ color: tierColor(row.tier) }">{{ row.tier }}</span>
+            <span class="tier-mini" :style="{ color: tierColor(row) }">{{ row.tier }}</span>
           </template>
         </el-table-column>
         <el-table-column prop="points" label="积分" width="100" align="center" />
@@ -95,11 +95,6 @@ ChartJS.register(LinearScale, CategoryScale, PointElement, LineElement, Filler, 
 const route = useRoute()
 const router = useRouter()
 const userId = route.params.userId
-
-const TIER_COLORS = {
-  青铜: '#b08d57', 白银: '#a8b4c4', 黄金: '#f0c14b',
-  铂金: '#7fd8d8', 钻石: '#7db9f5', 星耀: '#c084fc', 王者: '#ff7a45',
-}
 
 const profile = ref({})
 const loaded = ref(false)
@@ -138,7 +133,8 @@ const historyOptions = {
   plugins: { legend: { display: true, labels: { boxWidth: 12 } } },
 }
 
-const tierColor = (t) => TIER_COLORS[t] || 'inherit'
+// 段位色取后端下发的 tier_color（standing / archives 行均带），前端不再内置色表
+const tierColor = (row) => row.tier_color || 'inherit'
 
 const fmtTime = (iso) => {
   if (!iso) return ''

@@ -44,7 +44,7 @@
           </el-table-column>
           <el-table-column label="段位" width="90" align="center">
             <template #default="{ row }">
-              <span class="tier-mini" :style="{ color: tierColor(row.tier) }">{{ row.tier }}</span>
+              <span class="tier-mini" :style="{ color: tierColor(row) }">{{ row.tier }}</span>
             </template>
           </el-table-column>
           <el-table-column prop="points" label="个人积分" width="100" align="center" />
@@ -116,10 +116,6 @@ import { useAuthStore } from '../stores/auth'
 
 const auth = useAuthStore()
 const isTeacher = computed(() => auth.user?.role === 'teacher')
-const TIER_COLORS = {
-  青铜: '#b08d57', 白银: '#a8b4c4', 黄金: '#f0c14b',
-  铂金: '#7fd8d8', 钻石: '#7db9f5', 王者: '#ff7a45',
-}
 
 const myTeam = ref(null)
 const teams = ref([])
@@ -129,7 +125,8 @@ const createForm = ref({ name: '', description: '' })
 let pollTimer = null
 
 const isMyTeamCaptain = computed(() => myTeam.value && myTeam.value.captain_id === auth.user?.id)
-const tierColor = (t) => TIER_COLORS[t] || 'inherit'
+// 段位色由后端 /api/teams 队员行的 tier_color 下发（旧本地表缺「星耀」，已删）
+const tierColor = (row) => row.tier_color || 'inherit'
 
 const load = async () => {
   const boardRes = await request.get('/api/teams')

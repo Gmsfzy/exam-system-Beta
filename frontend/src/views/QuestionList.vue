@@ -29,10 +29,21 @@
           />
         </div>
         <el-select v-model="filter.major_id" placeholder="全部专业" clearable class="filter-select" @change="handleMajorChange">
-          <el-option v-for="m in majors" :key="m.id" :label="m.name" :value="m.id" />
+          <template #header>
+            <div v-if="fMajorSelfAll.length" style="padding: 4px 12px; font-size: 12px; color: #909399; cursor: pointer;"
+                 @click.stop="fMajorExpanded = !fMajorExpanded">
+              {{ fMajorExpanded ? '▾ 收起自由学习空间' : '▸ 展开自由学习空间（' + fMajorSelfAll.length + '）' }}
+            </div>
+          </template>
+          <el-option-group label="专业课程">
+            <el-option v-for="m in fMajorReal" :key="m.id" :label="m.name" :value="m.id" />
+          </el-option-group>
+          <el-option-group v-if="fMajorSelfShown.length" :label="SELF_LEARN_GROUP_LABEL(fMajorSelfAll.length)">
+            <el-option v-for="m in fMajorSelfShown" :key="m.id" :label="m.name" :value="m.id" />
+          </el-option-group>
         </el-select>
         <el-select v-model="filter.course_id" placeholder="全部课程" clearable class="filter-select">
-          <el-option v-for="c in filteredCourses" :key="c.id" :label="c.name" :value="c.id" />
+          <el-option v-for="c in filteredCourses" :key="c.id" :label="courseLabel(c)" :value="c.id" />
         </el-select>
         <el-select v-model="filter.type" placeholder="全部题型" clearable class="filter-select">
           <el-option v-for="(label, key) in typeLabels" :key="key" :label="label" :value="key" />
@@ -415,14 +426,25 @@
           <el-col :span="12">
             <el-form-item label="专业">
               <el-select v-model="form.major_id" style="width: 100%" @change="handleMajorChangeInForm">
-                <el-option v-for="m in majors" :key="m.id" :label="m.name" :value="m.id" />
+                <template #header>
+                  <div v-if="gMajorSelfAll.length" style="padding: 4px 12px; font-size: 12px; color: #909399; cursor: pointer;"
+                       @click.stop="gMajorExpanded = !gMajorExpanded">
+                    {{ gMajorExpanded ? '▾ 收起自由学习空间' : '▸ 展开自由学习空间（' + gMajorSelfAll.length + '）' }}
+                  </div>
+                </template>
+                <el-option-group label="专业课程">
+                  <el-option v-for="m in gMajorReal" :key="m.id" :label="m.name" :value="m.id" />
+                </el-option-group>
+                <el-option-group v-if="gMajorSelfShown.length" :label="SELF_LEARN_GROUP_LABEL(gMajorSelfAll.length)">
+                  <el-option v-for="m in gMajorSelfShown" :key="m.id" :label="m.name" :value="m.id" />
+                </el-option-group>
               </el-select>
             </el-form-item>
           </el-col>
           <el-col :span="12">
             <el-form-item label="课程">
               <el-select v-model="form.course_id" style="width: 100%" placeholder="请选择课程">
-                <el-option v-for="c in formFilteredCourses" :key="c.id" :label="c.name" :value="c.id" />
+                <el-option v-for="c in formFilteredCourses" :key="c.id" :label="courseLabel(c)" :value="c.id" />
               </el-select>
             </el-form-item>
           </el-col>
@@ -560,6 +582,7 @@ import {
   ChatDotRound
 } from '@element-plus/icons-vue'
 import RichContent from '../components/RichContent.vue'
+import { useCatalogGroups, isSelfLearnItem, SELF_LEARN_GROUP_LABEL } from '../utils/catalog'
 
 const router = useRouter()
 
@@ -632,6 +655,17 @@ const formFilteredCourses = computed(() => {
   if (!form.value.major_id) return courses.value
   return courses.value.filter(c => c.major_id === form.value.major_id)
 })
+
+// v7.47 主数据跨模块互通：后端不再屏蔽自我学习的「自由学习空间」，这里按 origin 分组：
+// 真实专业在上，容器专业独立成组且默认收起（下拉头部展开）；课程跟着所属专业出现，
+// 只加来源后缀不再单独分组。
+const { realItems: fMajorReal, selfLearnItems: fMajorSelfAll,
+        shownSelfItems: fMajorSelfShown, showSelfLearn: fMajorExpanded } =
+  useCatalogGroups(majors, { keepId: () => filter.value.major_id })
+const { realItems: gMajorReal, selfLearnItems: gMajorSelfAll,
+        shownSelfItems: gMajorSelfShown, showSelfLearn: gMajorExpanded } =
+  useCatalogGroups(majors, { keepId: () => form.value.major_id })
+const courseLabel = (c) => (isSelfLearnItem(c) ? `${c.name}（自由学习）` : c.name)
 
 const handleMajorChange = () => {
   filter.value.course_id = ''

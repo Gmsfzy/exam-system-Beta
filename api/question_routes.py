@@ -9,6 +9,7 @@ import csv
 import json
 
 from utils.timeutil import iso_local
+from utils.course_defaults import resolve_course_credit
 
 # 与 app.py 的 UPLOAD_FOLDER 保持同源：统一使用 Config.APP_DIR（frozen = exe 旁；dev = 项目根）
 UPLOAD_FOLDER = os.path.join(Config.APP_DIR, 'uploads')
@@ -570,7 +571,9 @@ def _get_or_create_course(course_name, major_id):
         return None
     course = Course.query.filter_by(name=course_name, major_id=major_id).first()
     if not course:
-        course = Course(name=course_name, major_id=major_id, description=f'自动创建：{course_name}')
+        course = Course(name=course_name, major_id=major_id,
+                        description=f'自动创建：{course_name}',
+                        credit=resolve_course_credit(course_name, None))
         db.session.add(course)
         db.session.commit()
     return course

@@ -7,6 +7,7 @@ from utils.notify import create_notification
 from utils.security import limiter, RateLimitConfig, verify_token
 from utils.logger import logger
 from utils.permissions import require_teacher
+from utils.course_defaults import resolve_course_credit
 import time
 
 api_ai_bp = Blueprint('api_ai', __name__)
@@ -47,7 +48,8 @@ def api_ai_generate():
     if course_name:
         course = Course.query.filter_by(name=course_name, major_id=major.id).first()
         if not course:
-            course = Course(name=course_name, major_id=major.id)
+            course = Course(name=course_name, major_id=major.id,
+                            credit=resolve_course_credit(course_name, None))
             db.session.add(course)
             db.session.commit()
             db.session.refresh(course)

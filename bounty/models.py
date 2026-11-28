@@ -289,7 +289,7 @@ class BountyVote(db.Model):
 
 
 class BountyReport(db.Model):
-    """举报（P3 治理）：针对悬赏或投稿，待管理员处理。"""
+    """举报（P3 治理）：针对悬赏或投稿，待教师处理。"""
     __tablename__ = 'bounty_report'
     id = db.Column(db.Integer, primary_key=True)
     bounty_id = db.Column(db.Integer, db.ForeignKey('bounty.id'))        # 可空，二选一

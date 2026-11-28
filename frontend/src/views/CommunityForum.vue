@@ -13,7 +13,7 @@
           我的收藏
         </el-button>
         <el-button
-          v-if="isTeacherOrAdmin"
+          v-if="isTeacher"
           type="warning"
           plain
           :icon="Warning"
@@ -210,7 +210,8 @@ const route = useRoute()
 const auth = useAuthStore()
 
 const isLoggedIn = computed(() => !!auth.token)
-const isTeacherOrAdmin = computed(() => ['teacher', 'admin'].includes(auth.user?.role))
+// 系统没有 admin 角色（RoleEnum 仅 teacher/student/bot），管理入口一律看 teacher
+const isTeacher = computed(() => auth.user?.role === 'teacher')
 
 // Task 8 轻联动:从题目/作业/考试详情页跳进来的关联过滤
 const linkedType = computed(() => (route.query.linked_type || '').trim())

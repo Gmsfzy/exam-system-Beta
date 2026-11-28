@@ -644,6 +644,22 @@ MATERIAL_KIND_NAMES = {
     'summary': '高浓度摘要', 'quiz': '练习题集', 'lesson_plan': '教案（教学设计）',
 }
 
+# 手写资料不在 AI 模板表内（`MATERIAL_TEMPLATES` 与 `MATERIAL_KIND_NAMES` 的键集
+# 一致性由 tests/test_material_batch.py 钉住，不能往里加 manual），但它是合法入库
+# 形态且有自己的用户可见名，展示名单独补这一档。
+MATERIAL_KIND_EXTRA_NAMES = {'manual': '手写资料'}
+
+
+def material_kind_name(kind):
+    """形态码 -> 中文名（单一事实源）：AI 模板名 + 手写档，未知回落「学习文档」。
+
+    v7.45 起随资料行下发 `kind_name`，前端不再各自内置短名表（曾有 3 份副本，
+    写的「讲义+导图 / 摘要 / 视频脚本」与本表全名不一致）。
+    """
+    return (MATERIAL_KIND_NAMES.get(kind) or MATERIAL_KIND_EXTRA_NAMES.get(kind)
+            or '学习文档')
+
+
 # 教案的骨架与讲义不同：缺的是“怎么教”的环节设计，不是知识展开，故单独给降级大纲
 _DEGRADED_LESSON_PLAN = (
     "【AI 服务暂不可用】以下为系统生成的教案框架，可稍后重新生成完整内容。\n\n"

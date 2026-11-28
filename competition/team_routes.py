@@ -8,7 +8,7 @@ from utils.timeutil import iso_local
 from utils.security import verify_token
 from competition.models import Team, TeamMember, UserPointsProfile
 from competition.gamification import (
-    current_season, ensure_profile, tier_of, check_and_grant,
+    current_season, ensure_profile, tier_of, tier_color_of, check_and_grant,
 )
 
 team_bp = Blueprint('teams', __name__)
@@ -30,26 +30,18 @@ def _require_student():
     return user, None
 
 
-def _team_season_points(team, season):
-    """战队积分 = 队员当前赛季竞技积分之和（实时计算）"""
-    total = 0
-    for m in team.members:
-        p = UserPointsProfile.query.filter_by(user_id=m.user_id, season=season).first()
-        if p:
-            total += p.points
-    return total
-
-
 def _team_dict(team, season):
     members = []
     for m in team.members:
         p = UserPointsProfile.query.filter_by(user_id=m.user_id, season=season).first()
+        tier = tier_of(p.points) if p else tier_of(0)
         members.append({
             'user_id': m.user_id,
             'username': m.user.username,
             'role': m.role,
             'points': p.points if p else 0,
-            'tier': tier_of(p.points) if p else tier_of(0),
+            'tier': tier,
+            'tier_color': tier_color_of(tier),
             'joined_at': iso_local(m.joined_at),
         })
     members.sort(key=lambda x: (-x['points'], x['user_id']))

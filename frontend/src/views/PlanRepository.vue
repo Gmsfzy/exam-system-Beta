@@ -42,8 +42,13 @@
           </span>
           <span v-for="s in subjects" :key="s.id"
             :class="['subject-chip', { active: activeSubjectId === s.id }]"
+            :title="subjectTip(s)"
             @click="selectSubject(s.id)">
             {{ s.name }}<em class="chip-count">{{ s.templates_count }}</em>
+            <span v-if="s.major_name" class="chip-tag linked"
+                  @click.stop="openMajorDlg(s)">专业·{{ s.major_name }}</span>
+            <span v-else class="chip-tag suggest"
+                  @click.stop="openMajorDlg(s)">{{ s.suggested_major_name ? '可关联' : '未关联' }}</span>
             <span v-if="s.is_mine" class="chip-del" title="删除该学科" @click.stop="removeSubject(s)">×</span>
           </span>
           <span v-if="!subjectLoading && !subjects.length" class="subject-empty">
@@ -101,11 +106,13 @@
                 </span>
                 <div class="tc-ops">
                   <el-button size="small" text @click="viewTemplate(t)">详情</el-button>
-                  <template v-if="t.is_mine">
+                  <!-- 能不能改由后端 can_edit 下发：内置框架教师可直改（保存即本地化），学生只读 -->
+                  <template v-if="t.can_edit">
                     <el-button size="small" text type="primary" @click="openEdit(t)">编辑</el-button>
-                    <el-button size="small" text type="danger" @click="removeTemplate(t)">删除</el-button>
+                    <el-button v-if="!t.is_builtin" size="small" text type="danger" @click="removeTemplate(t)">删除</el-button>
+                    <el-button v-if="t.can_restore && !t.is_builtin" size="small" text @click="restoreBuiltin(t)">恢复内置</el-button>
                   </template>
-                  <el-button v-else size="small" text @click="forkTemplate(t)">复制</el-button>
+                  <el-button v-if="!t.is_mine" size="small" text @click="forkTemplate(t)">复制</el-button>
                   <el-button size="small" type="primary" @click="askUse(t)">使用</el-button>
                 </div>
               </div>
@@ -173,7 +180,7 @@
           />
           <el-select v-model="filters.major_id" placeholder="全部专业" clearable
             style="width: 180px" @change="loadTemplates">
-            <el-option v-for="m in majors" :key="m.id" :label="m.name" :value="m.id" />
+            <el-option v-for="m in majors" :key="m.id" :label="majorLabel(m)" :value="m.id" />
           </el-select>
           <el-select v-model="filters.type" placeholder="全部类型" clearable
             style="width: 150px" @change="loadTemplates">
@@ -215,9 +222,10 @@
                 </span>
                 <div class="tc-ops">
                   <el-button size="small" text @click="viewTemplate(t)">详情</el-button>
-                  <template v-if="t.is_mine">
+                  <template v-if="t.can_edit">
                     <el-button size="small" text type="primary" @click="openEdit(t)">编辑</el-button>
-                    <el-button size="small" text type="danger" @click="removeTemplate(t)">删除</el-button>
+                    <el-button v-if="!t.is_builtin" size="small" text type="danger" @click="removeTemplate(t)">删除</el-button>
+                    <el-button v-if="t.can_restore && !t.is_builtin" size="small" text @click="restoreBuiltin(t)">恢复内置</el-button>
                   </template>
                   <el-button size="small" type="primary" @click="askUse(t)">使用</el-button>
                 </div>
@@ -263,6 +271,8 @@
       <template #footer>
         <el-button @click="detailDlg = false">关闭</el-button>
         <el-button v-if="detail && !detail.is_mine" @click="forkTemplate(detail)">复制为我的架构</el-button>
+        <el-button v-if="detail && detail.can_restore && !detail.is_builtin" @click="restoreBuiltin(detail)">恢复内置</el-button>
+        <el-button v-if="detail && detail.can_edit" @click="openEdit(detail)">编辑</el-button>
         <el-button type="primary" @click="detail && askUse(detail)">使用此模板</el-button>
       </template>
     </el-drawer>
@@ -272,7 +282,7 @@
       <el-form label-width="90px">
         <el-form-item v-if="!useTarget?.is_framework" label="所属专业" required>
           <el-select v-model="useMajorId" placeholder="选择专业" filterable style="width: 100%">
-            <el-option v-for="m in majors" :key="m.id" :label="m.name" :value="m.id" />
+            <el-option v-for="m in majors" :key="m.id" :label="majorLabel(m)" :value="m.id" />
           </el-select>
         </el-form-item>
         <el-form-item label="计划标题">
@@ -339,11 +349,31 @@
         <el-form-item label="名称" required>
           <el-input v-model="subjectForm.name" maxlength="50" placeholder="如：数据结构、考研数学、电工证" />
         </el-form-item>
+        <el-form-item label="关联专业">
+          <el-select v-model="subjectForm.major_id" placeholder="留空则同名时自动关联" clearable filterable
+                     style="width: 100%">
+            <el-option v-for="m in majorOptions" :key="m.id" :label="m.label" :value="m.id" />
+          </el-select>
+        </el-form-item>
       </el-form>
       <p class="form-hint">添加后即可在该分类下创建学习架构；学科只属于你自己，不会影响他人目录。</p>
+      <p class="form-hint">这里的「关联专业」指向在线考试/作业共用的那套专业，选上后两边数据直接互通。</p>
       <template #footer>
         <el-button @click="subjectDlg = false">取消</el-button>
         <el-button type="primary" :loading="subjectSaving" @click="saveSubject">添加</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- ── 学科关联教学专业 ──────────────────────────────── -->
+    <el-dialog v-model="majorDlg" :title="`关联专业 · ${majorTarget ? majorTarget.name : ''}`" width="460px">
+      <el-select v-model="majorPick" placeholder="选择要关联的教学专业" clearable filterable style="width: 100%">
+        <el-option v-for="m in majorOptions" :key="m.id" :label="m.label" :value="m.id" />
+      </el-select>
+      <p class="form-hint">专业与在线考试、作业、练习共用同一套目录；关联后这里能直接看到该专业下的课程与章节。</p>
+      <p class="form-hint">清空并确定即解除关联，模板本身不受影响。</p>
+      <template #footer>
+        <el-button @click="majorDlg = false">取消</el-button>
+        <el-button type="primary" :loading="majorSaving" @click="saveMajorBind">确定</el-button>
       </template>
     </el-dialog>
 
@@ -369,7 +399,7 @@
           </el-form-item>
           <el-form-item label="关联专业">
             <el-select v-model="editor.form.major_id" placeholder="仅大学专业库需要（可不选）" clearable filterable style="width: 100%">
-              <el-option v-for="m in majors" :key="m.id" :label="m.name" :value="m.id" />
+              <el-option v-for="m in majors" :key="m.id" :label="majorLabel(m)" :value="m.id" />
             </el-select>
           </el-form-item>
           <el-form-item label="模板形态">
@@ -689,13 +719,13 @@
         <template v-else>
           <el-form-item v-if="['course', 'chapter', 'knowledge_point'].includes(itemForm.item_type)" label="专业">
             <el-select v-model="picker.majorId" filterable placeholder="选择专业" style="width: 100%" @change="loadPickerCourses">
-              <el-option v-for="m in majors" :key="m.id" :label="m.name" :value="m.id" />
+              <el-option v-for="m in majors" :key="m.id" :label="majorLabel(m)" :value="m.id" />
             </el-select>
           </el-form-item>
           <el-form-item v-if="['course', 'chapter', 'knowledge_point'].includes(itemForm.item_type)" label="课程" required>
             <el-select v-model="picker.courseId" filterable placeholder="选择课程" style="width: 100%"
               :disabled="!picker.majorId" @change="loadPickerChapters">
-              <el-option v-for="c in picker.courses" :key="c.id" :label="c.name" :value="c.id" />
+              <el-option v-for="c in picker.courses" :key="c.id" :label="courseLabel(c)" :value="c.id" />
             </el-select>
           </el-form-item>
           <el-form-item v-if="['chapter', 'knowledge_point'].includes(itemForm.item_type)" label="章节" required>
@@ -754,6 +784,7 @@ import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Plus, Search, MagicStick } from '@element-plus/icons-vue'
 import request from '../utils/request'
+import { isSelfLearnItem } from '../utils/catalog'
 
 const router = useRouter()
 
@@ -927,7 +958,7 @@ const onTabChange = (name) => {
 // ── 学科/专业添加 ───────────────────────────────────────
 const subjectDlg = ref(false)
 const subjectSaving = ref(false)
-const subjectForm = reactive({ name: '', category: 'university' })
+const subjectForm = reactive({ name: '', category: 'university', major_id: null })
 const editorSubjects = ref([])
 
 const loadEditorSubjects = async (category) => {
@@ -939,9 +970,11 @@ const loadEditorSubjects = async (category) => {
   } catch (e) { editorSubjects.value = [] }
 }
 
-const openSubjectDlg = (category) => {
+const openSubjectDlg = async (category) => {
   subjectForm.name = ''
   subjectForm.category = category || activeCategory.value
+  subjectForm.major_id = null
+  if (!majors.value.length) await loadMajors()
   subjectDlg.value = true
 }
 
@@ -951,9 +984,9 @@ const saveSubject = async () => {
   subjectSaving.value = true
   try {
     const res = await request.post('/api/learning/plan-templates/subjects', {
-      name, category: subjectForm.category,
+      name, category: subjectForm.category, major_id: subjectForm.major_id || undefined,
     })
-    ElMessage.success('学科已添加')
+    ElMessage.success(res.data.message || '学科已添加')
     subjectDlg.value = false
     if (subjectForm.category === activeCategory.value) {
       await loadSubjects(activeCategory.value)
@@ -982,6 +1015,52 @@ const removeSubject = async (s) => {
     loadFrameworks()
     loadCategories()
   } catch (e) { /* 拦截器已提示 */ }
+}
+
+// ── 学科 ↔ 教学专业映射（v7.47 主数据互通）─────────────────
+const majorDlg = ref(false)
+const majorTarget = ref(null)
+const majorPick = ref(null)
+const majorSaving = ref(false)
+
+// 复用页面已有的 majors（/api/majors 六模块同一套）；容器专业也列在里面：
+// 它下面挂的就是自我学习自建的课程，规划时同样能选，只在后缀上标清来源
+const majorOptions = computed(() => majors.value.map(m => ({
+  id: m.id,
+  label: isSelfLearnItem(m)
+    ? `${m.name}（自我学习空间）`
+    : `${m.name} · ${m.courses_count || 0} 门课程`,
+})))
+
+// 六模块共用一套专业/课程，自我学习容器的条目不再屏蔽，只在后缀上标清来源
+const majorLabel = (m) => (isSelfLearnItem(m) ? `${m.name}（自我学习空间）` : m.name)
+const courseLabel = (c) => (isSelfLearnItem(c) ? `${c.name}（自我学习空间）` : c.name)
+
+const subjectTip = (s) => {
+  if (s.major_name) return `已关联专业「${s.major_name}」，${s.major_courses || 0} 门课程，点击调整`
+  if (s.suggested_major_name) return `发现同名专业「${s.suggested_major_name}」，点击关联`
+  return '未关联教学专业，点击可选择关联'
+}
+
+const openMajorDlg = async (s) => {
+  majorTarget.value = s
+  majorPick.value = s.major_id || s.suggested_major_id || null
+  if (!majors.value.length) await loadMajors()
+  majorDlg.value = true
+}
+
+const saveMajorBind = async () => {
+  const s = majorTarget.value
+  if (!s) return
+  majorSaving.value = true
+  try {
+    const res = await request.put(`/api/learning/plan-templates/subjects/${s.id}/major`,
+      { major_id: majorPick.value || null })
+    ElMessage.success(res.data.message || '专业映射已更新')
+    majorDlg.value = false
+    await loadSubjects(activeCategory.value)
+  } catch (e) { /* 拦截器已提示 */ }
+  majorSaving.value = false
 }
 
 // ── 详情 ────────────────────────────────────────────────
@@ -1489,12 +1568,11 @@ const saveTemplate = async () => {
   editor.saving = true
   const payload = { ...editor.form, items: editor.items }
   try {
-    if (editor.id) {
-      await request.put(`/api/learning/plan-templates/${editor.id}`, payload)
-    } else {
-      await request.post('/api/learning/plan-templates', payload)
-    }
-    ElMessage.success('模板已保存')
+    const res = editor.id
+      ? await request.put(`/api/learning/plan-templates/${editor.id}`, payload)
+      : await request.post('/api/learning/plan-templates', payload)
+    // 教师改内置框架时后端会返回「已转为本地版本」的提示，直接用它的口径
+    ElMessage.success((res && res.data && res.data.message) || '模板已保存')
     editor.visible = false
     if (activeTab.value === 'catalog') activeTab.value = 'mine'
     loadCategories()
@@ -1524,6 +1602,22 @@ const removeTemplate = async (t) => {
     } else {
       loadTemplates()
     }
+  } catch (e) { /* 拦截器已提示 */ }
+}
+
+const restoreBuiltin = async (t) => {
+  try {
+    await ElMessageBox.confirm(
+      `把「${t.title}」恢复为出厂内容？你本地改过的阶段与条目会被覆盖。`, '恢复内置',
+      { type: 'warning' })
+  } catch (e) { return }
+  try {
+    const res = await request.post(`/api/learning/plan-templates/${t.id}/restore-builtin`)
+    ElMessage.success(res.data.message || '已恢复为出厂内容')
+    detailDlg.value = false
+    loadCategories()
+    loadFrameworks()
+    loadSubjects(activeCategory.value)
   } catch (e) { /* 拦截器已提示 */ }
 }
 
@@ -1890,6 +1984,28 @@ onMounted(() => {
 
 .chip-del:hover {
   color: #f56c6c;
+}
+
+.chip-tag {
+  font-size: 11px;
+  line-height: 1.5;
+  padding: 0 6px;
+  border-radius: 6px;
+  cursor: pointer;
+  max-width: 150px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chip-tag.linked {
+  color: var(--brand-primary, #06b6d4);
+  background: color-mix(in srgb, var(--brand-primary, #06b6d4) 12%, transparent);
+}
+
+.chip-tag.suggest {
+  color: var(--text-muted);
+  border: 1px dashed var(--border-color);
 }
 
 .subject-empty {

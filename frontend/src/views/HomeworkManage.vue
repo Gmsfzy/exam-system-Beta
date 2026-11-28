@@ -173,7 +173,7 @@
         </el-form-item>
         <el-form-item label="所属课程">
           <el-select v-model="form.course_id" clearable filterable placeholder="不关联（仅成绩册需要）" style="width: 240px">
-            <el-option v-for="cs in courses" :key="cs.id" :label="cs.name" :value="cs.id" />
+            <el-option v-for="cs in courses" :key="cs.id" :label="courseLabel(cs)" :value="cs.id" />
           </el-select>
           <span class="hint">挂课后该作业会计入课程成绩册的加权总评</span>
         </el-form-item>
@@ -265,7 +265,18 @@
               <div class="picker-tools">
                 <el-select v-model="pickMajor" filterable placeholder="按专业筛选题库" clearable
                            style="width: 180px" @change="loadQuestions">
-                  <el-option v-for="m in majors" :key="m.id" :label="m.name" :value="m.id" />
+                  <template #header>
+                    <div v-if="pickMajorSelfAll.length" style="padding: 4px 12px; font-size: 12px; color: #909399; cursor: pointer;"
+                         @click.stop="pickMajorExpanded = !pickMajorExpanded">
+                      {{ pickMajorExpanded ? '▾ 收起自由学习空间' : '▸ 展开自由学习空间（' + pickMajorSelfAll.length + '）' }}
+                    </div>
+                  </template>
+                  <el-option-group label="专业课程">
+                    <el-option v-for="m in pickMajorReal" :key="m.id" :label="m.name" :value="m.id" />
+                  </el-option-group>
+                  <el-option-group v-if="pickMajorSelfShown.length" :label="SELF_LEARN_GROUP_LABEL(pickMajorSelfAll.length)">
+                    <el-option v-for="m in pickMajorSelfShown" :key="m.id" :label="m.name" :value="m.id" />
+                  </el-option-group>
                 </el-select>
                 <el-select v-model="randDifficulty" placeholder="难度" clearable size="small" style="width: 96px">
                   <el-option v-for="d in DIFFICULTY_OPTIONS" :key="d.value" :label="d.label" :value="d.value" />
@@ -347,7 +358,18 @@
         <el-form-item label="专业" required>
           <el-select v-model="tplForm.major_id" filterable placeholder="必选，决定题库范围"
                      @change="onTplMajorChange" style="width: 100%">
-            <el-option v-for="m in majors" :key="m.id" :label="m.name" :value="m.id" />
+            <template #header>
+              <div v-if="tplMajorSelfAll.length" style="padding: 4px 12px; font-size: 12px; color: #909399; cursor: pointer;"
+                   @click.stop="tplMajorExpanded = !tplMajorExpanded">
+                {{ tplMajorExpanded ? '▾ 收起自由学习空间' : '▸ 展开自由学习空间（' + tplMajorSelfAll.length + '）' }}
+              </div>
+            </template>
+            <el-option-group label="专业课程">
+              <el-option v-for="m in tplMajorReal" :key="m.id" :label="m.name" :value="m.id" />
+            </el-option-group>
+            <el-option-group v-if="tplMajorSelfShown.length" :label="SELF_LEARN_GROUP_LABEL(tplMajorSelfAll.length)">
+              <el-option v-for="m in tplMajorSelfShown" :key="m.id" :label="m.name" :value="m.id" />
+            </el-option-group>
           </el-select>
         </el-form-item>
         <el-form-item label="课程 / 章节">
@@ -516,6 +538,7 @@ import { useRouter } from 'vue-router'
 import { Notebook, Plus, Delete, ArrowDown, Upload, MagicStick, Download, Search } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import request from '../utils/request'
+import { useCatalogGroups, isSelfLearnItem, SELF_LEARN_GROUP_LABEL } from '../utils/catalog'
 import { DIFFICULTY_OPTIONS, difficultyLabel } from '../utils/enums'
 
 const router = useRouter()
@@ -554,6 +577,17 @@ const tplForm = reactive({
   distribution: { easy: 0, medium: 0, hard: 0 },
   count: 5, default_score: 5, roster: [], deadline_hours: 0
 })
+
+// v7.47 主数据跨模块互通：作业侧的专业/课程同样拿到自我学习容器的项（origin=self_learn），
+// 真实专业在上、容器专业默认收起可展开；课程加来源后缀。
+const { realItems: pickMajorReal, selfLearnItems: pickMajorSelfAll,
+        shownSelfItems: pickMajorSelfShown, showSelfLearn: pickMajorExpanded } =
+  useCatalogGroups(majors, { keepId: () => pickMajor.value })
+const { realItems: tplMajorReal, selfLearnItems: tplMajorSelfAll,
+        shownSelfItems: tplMajorSelfShown, showSelfLearn: tplMajorExpanded } =
+  useCatalogGroups(majors, { keepId: () => tplForm.major_id })
+const courseLabel = (c) => (isSelfLearnItem(c) ? `${c.name}（自由学习）` : c.name)
+
 const previewDialog = ref(false)
 const previewLoading = ref(false)
 const previewResult = ref(null)

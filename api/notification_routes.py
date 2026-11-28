@@ -1,5 +1,7 @@
 from flask import Blueprint, request, jsonify, current_app
-from database.models import Notification, User, Exam, Result, NotificationTypeEnum
+from database.models import (
+    Notification, User, Exam, ExamSession, Answer, Result, NotificationTypeEnum,
+)
 from database import db
 from utils.timeutil import utcnow, iso_local, fmt_local
 from utils.security import verify_token
@@ -8,6 +10,12 @@ from datetime import timedelta
 
 api_notification_bp = Blueprint('api_notification', __name__)
 
+# 文案常量化：去重要按 title 比对，写两处字面量迟早改得不一致导致去重失效
+PUBLISH_TITLE_PREFIX = '新考试发布：'
+MANUAL_GRADE_TITLE = '有新的试卷需要人工批改'
+MANUAL_GRADE_REPEAT_HOURS = 24    # 同一场考试的批改提醒最密一天一次
+
+
 def _current_user():
     """通知接口统一鉴权：身份只认 JWT，不再信任 user_id 参数（防 IDOR）。"""
     user = verify_token()
@@ -15,18 +23,36 @@ def _current_user():
         return None, (jsonify({'error': '请先登录'}), 401)
     return user, None
 
-def create_exam_publish_notification(exam):
-    """考试发布时给所有学生发送通知"""
-    students = User.query.filter_by(role='student').all()
-    for student in students:
+def create_exam_publish_notification(exam, commit=True):
+    """考试发布时提醒**受邀名单里的**学生（v7.46 接线到发布接口）。
+
+    不群发全体学生的原因：本场考不考得到他是看 `exam_students` 名单的，给没被邀请的
+    人也发「你有一场考试」既是噪音也是信息泄漏（考试标题外泄）。每位学生每场只发一次，
+    避免「撤回发布→再发布」刷屏。返回实际条数。不传 commit=False 时自行提交。
+    """
+    title = '%s%s' % (PUBLISH_TITLE_PREFIX, exam.title)
+    sent = 0
+    for es in list(exam.exam_students):
+        student = es.student
+        if student is None:
+            continue
+        exists = Notification.query.filter_by(user_id=student.id, related_type='exam',
+                                             related_id=exam.id, title=title).first()
+        if exists:
+            continue
         create_notification(
             user_id=student.id,
-            title=f'新考试发布：{exam.title}',
+            title=title,
             content=f'考试「{exam.title}」已发布，请及时查看并参加。',
             type='info',
             related_type='exam',
-            related_id=exam.id
+            related_id=exam.id,
+            commit=False
         )
+        sent += 1
+    if sent and commit:
+        db.session.commit()
+    return sent
 
 def create_exam_result_notification(result, commit=True):
     """考试成绩发布时给学生发送通知。
@@ -46,21 +72,44 @@ def create_exam_result_notification(result, commit=True):
         commit=commit
     )
 
-def create_manual_grade_notification(exam_id):
-    """有需要人工评分的试卷时给教师发送通知"""
-    teachers = User.query.filter_by(role='teacher').all()
-    exam = db.session.get(Exam, exam_id)
-    exam_title = exam.title if exam else '某次考试'
-    
-    for teacher in teachers:
-        create_notification(
-            user_id=teacher.id,
-            title=f'有新的试卷需要批改',
-            content=f'考试「{exam_title}」有试卷需要人工批改，请及时处理。',
-            type='warning',
-            related_type='exam',
-            related_id=exam_id
-        )
+def create_manual_grade_notification(exam, commit=True):
+    """本场考试出现待人工批改的试卷时提醒**创建教师**（v7.46 接线到交卷结算）。
+
+    两处与旧写法不同：
+    - 只提醒 exam 创建者，不给全体教师群发——别的教师既改不动这份卷也不该收到提醒；
+    - 按 24h 窗口去重：30 人交卷刷 30 条同样提醒没人受得了，而「批完一批后再也没信儿」
+      也不能接受，所以同一场考试一天最多一条。
+    返回 1/0 表示是否发了。
+    """
+    pending = (db.session.query(Answer.id)
+               .join(ExamSession, Answer.session_id == ExamSession.id)
+               .filter(ExamSession.exam_id == exam.id,
+                       Answer.needs_manual_grade.is_(True),
+                       Answer.manual_score.is_(None)).count())
+    if not pending:
+        return 0
+    teacher = db.session.get(User, exam.creator_id)
+    if teacher is None:
+        return 0
+    since = utcnow() - timedelta(hours=MANUAL_GRADE_REPEAT_HOURS)
+    recent = Notification.query.filter(
+        Notification.user_id == teacher.id,
+        Notification.related_type == 'exam',
+        Notification.related_id == exam.id,
+        Notification.title == MANUAL_GRADE_TITLE,
+        Notification.created_at >= since).first()
+    if recent:
+        return 0
+    create_notification(
+        user_id=teacher.id,
+        title=MANUAL_GRADE_TITLE,
+        content=f'考试「{exam.title}」有 {pending} 题需要人工批改，请及时处理。',
+        type='warning',
+        related_type='exam',
+        related_id=exam.id,
+        commit=commit
+    )
+    return 1
 
 @api_notification_bp.route('/notifications', methods=['GET'])
 def get_notifications():

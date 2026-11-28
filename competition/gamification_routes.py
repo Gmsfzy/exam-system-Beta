@@ -16,7 +16,7 @@ from competition.models import (
 )
 from utils.permissions import require_teacher
 from competition.gamification import (
-    TIERS, TIER_COLORS, tier_of, tier_progress, current_season,
+    TIERS, TIER_COLORS, tier_of, tier_color_of, tier_progress, current_season,
     ensure_profile, season_rank_of, check_and_grant, BADGE_DEFS,
     get_or_create_rating,
 )
@@ -75,7 +75,7 @@ def rank_season(season):
                 .limit(100).all())
         board = [{
             'rank': a.rank, 'user_id': a.user_id, 'username': a.user.username,
-            'points': a.points, 'tier': a.tier,
+            'points': a.points, 'tier': a.tier, 'tier_color': tier_color_of(a.tier),
             'pk_win': a.pk_win, 'pk_total': a.pk_total,
             'timed_finished': a.timed_finished,
         } for a in rows]
@@ -84,7 +84,8 @@ def rank_season(season):
             own = SeasonArchive.query.filter_by(season=season, user_id=user.id).first()
             mine = ({'rank': own.rank, 'user_id': own.user_id,
                      'username': own.user.username, 'points': own.points,
-                     'tier': own.tier, 'pk_win': own.pk_win,
+                     'tier': own.tier, 'tier_color': tier_color_of(own.tier),
+                     'pk_win': own.pk_win,
                      'pk_total': own.pk_total, 'timed_finished': own.timed_finished}
                     if own else None)
         my = mine
@@ -99,9 +100,11 @@ def rank_season(season):
             key = (p.points, p.last_played_at)
             if key != prev_key:
                 rank, prev_key = i, key
+            tier = tier_of(p.points, rank, total_players)
             board.append({
                 'rank': rank, 'user_id': p.user_id, 'username': p.user.username,
-                'points': p.points, 'tier': tier_of(p.points, rank, total_players),
+                'points': p.points, 'tier': tier,
+                'tier_color': tier_color_of(tier),
                 'pk_win': p.pk_win, 'pk_total': p.pk_win + p.pk_lose + p.pk_draw,
                 'timed_finished': p.timed_finished,
                 'sanctioned': bool(p.user and p.user.is_sanctioned),
@@ -119,6 +122,7 @@ def rank_archives():
             .order_by(SeasonArchive.season.desc()).all())
     return jsonify([{
         'season': a.season, 'rank': a.rank, 'points': a.points, 'tier': a.tier,
+        'tier_color': tier_color_of(a.tier),
         'pk_win': a.pk_win, 'pk_total': a.pk_total, 'timed_finished': a.timed_finished,
     } for a in rows])
 
@@ -182,7 +186,8 @@ def rank_public_profile(user_id):
         'history': [{'day': r.day, 'points': r.points, 'elo': r.elo} for r in history],
         'badges': badges,
         'archives': [{'season': a.season, 'rank': a.rank, 'points': a.points,
-                      'tier': a.tier} for a in archives],
+                      'tier': a.tier, 'tier_color': tier_color_of(a.tier)}
+                     for a in archives],
     })
 
 
@@ -478,10 +483,12 @@ def _competition_profile(student_id, season):
     recent.sort(key=lambda x: x['at'] or '', reverse=True)
     recent = recent[:5]
 
+    my_tier = tier_of(p.points) if p else tier_of(0)
     return {
         'season': season,
         'points': p.points if p else 0,
-        'tier': tier_of(p.points) if p else tier_of(0),
+        'tier': my_tier,
+        'tier_color': tier_color_of(my_tier),
         'rank': season_rank_of(student_id, season),
         'pk': {'total': pk_total, 'win': pk_win,
                'lose': pk_total - pk_win if pk_total else 0,

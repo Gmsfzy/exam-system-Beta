@@ -18,6 +18,7 @@ from database.models import (
 from utils.logger import logger
 from utils.timeutil import utcnow, local_today
 from utils.notify import create_notification
+from utils.sys_config import cfg
 
 # ── 算法常量 ──────────────────────────────────────────────────────
 MASTERY_HALF_LIFE_DAYS = 30.0   # 掌握度展示衰减半衰期（天）
@@ -214,12 +215,20 @@ def ensure_review_item(user_id, question_id, source_type='wrong', due_at=None):
 
 
 def schedule_next_review(ri, correct):
-    """根据复习判分结果推进排期"""
+    """根据复习判分结果推进排期
+
+    间隔序列走运营参数 learning.review_intervals（库里没这行就用代码常量）；
+    只接受非空整数列，防一个坏值把复习排到 0 天或报错。
+    """
     now = utcnow()
     if correct:
+        intervals = cfg('learning.review_intervals', REVIEW_INTERVALS)
+        if not isinstance(intervals, list) or not intervals \
+                or any(isinstance(d, bool) or not isinstance(d, int) for d in intervals):
+            intervals = REVIEW_INTERVALS
         ri.repetitions = (ri.repetitions or 0) + 1
-        idx = min(ri.repetitions - 1, len(REVIEW_INTERVALS) - 1)
-        ri.interval_days = REVIEW_INTERVALS[idx]
+        idx = min(ri.repetitions - 1, len(intervals) - 1)
+        ri.interval_days = intervals[idx]
         ri.due_at = now + timedelta(days=ri.interval_days)
         if ri.repetitions >= REVIEW_RETIRE_REPS:
             ri.status = 'retired'
@@ -308,13 +317,6 @@ def week_checkin_days(user_id, today=None):
         StudyCheckin.day >= start, StudyCheckin.day <= today).all()
     return {c.day.isoformat(): {'minutes': c.minutes or 0,
                                 'tasks_done': c.tasks_done or 0} for c in rows}
-
-
-def last_active_date(user_id):
-    """最近一次有效学习日期（打卡），无则 None"""
-    c = StudyCheckin.query.filter_by(user_id=user_id) \
-        .order_by(StudyCheckin.day.desc()).first()
-    return c.day if c else None
 
 
 # ── 计划任务自动核销 ──────────────────────────────────────────────

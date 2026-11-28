@@ -1,19 +1,37 @@
-from database.models import Department, Major, Course, User, RoleEnum
+from database.models import User, RoleEnum
 from database import db
+import hashlib
 
 # 快速 PK 机器人（训练对手）账号名；供路由按名取 id
 BOT_USERNAME = '训练对手'
+# v7.46：旧版把占位口令直接写成一个固定字符串，而 `api_login` 又不按角色拒——
+# 等于仓库里公开挂着一个能用的账号密码。现在改成随机值，并保留旧常量只为把
+# 存量库那一行自愈掉（自愈后代码里这个字符串就不再是任何账号的有效口令）。
+_LEGACY_BOT_PASSWORD = '!disabled-not-login!'
+
+
+def _bot_placeholder_password():
+    """机器人登录用不上，随机占位口令确保不可被猜出。"""
+    import secrets
+    return '!' + secrets.token_urlsafe(24) + '!'
 
 
 def ensure_bot_user():
     """幂等确保系统训练机器人账号存在（快速 PK 无人匹配时填充）。
-    机器人不可登录（无有效密码）、role=bot 不参与排行/积分入账。
+    机器人不可登录（`api_login` 按角色拒绝 + 口令随机不可猜）、role=bot 不参与排行/积分入账。
     """
     bot = User.query.filter_by(username=BOT_USERNAME).first()
     if bot is not None:
+        # 存量库自愈：历史写死的占位口令换成随机值（一次 bcrypt 比对，启动开销可忽略）
+        try:
+            if bot.check_password(_LEGACY_BOT_PASSWORD):
+                bot.set_password(_bot_placeholder_password())
+                db.session.commit()
+        except Exception:
+            db.session.rollback()
         return bot
     bot = User(username=BOT_USERNAME, email='arena_bot@system.local', role=RoleEnum.BOT)
-    bot.set_password('!disabled-not-login!')  # 占位密码，禁止登录
+    bot.set_password(_bot_placeholder_password())  # 随机占位；能否登录由 api_login 的角色门禁决定
     db.session.add(bot)
     try:
         db.session.commit()
@@ -21,113 +39,6 @@ def ensure_bot_user():
         db.session.rollback()
         bot = User.query.filter_by(username=BOT_USERNAME).first()
     return bot
-
-def init_data():
-    if Department.query.first():
-        print('[DB] 数据库已初始化，跳过数据填充')
-        return
-
-    departments = [
-        {'name': '计算机学院', 'description': '负责计算机科学与技术、软件工程等专业的教学与研究'},
-        {'name': '信息学院', 'description': '负责信息管理、通信工程等专业的教学与研究'},
-        {'name': '数学学院', 'description': '负责数学、统计学等专业的教学与研究'},
-        {'name': '物理学院', 'description': '负责物理学、应用物理等专业的教学与研究'},
-        {'name': '经济管理学院', 'description': '负责经济、管理等专业的教学与研究'},
-    ]
-    dept_map = {}
-    for d in departments:
-        dept = Department(name=d['name'], description=d['description'])
-        db.session.add(dept)
-        db.session.flush()
-        dept_map[d['name']] = dept
-
-    majors = [
-        {'name': '计算机科学与技术', 'description': '培养计算机科学与技术领域的高级人才', 'dept': '计算机学院'},
-        {'name': '软件工程', 'description': '培养软件工程领域的高级人才', 'dept': '计算机学院'},
-        {'name': '人工智能', 'description': '培养人工智能领域的高级人才', 'dept': '计算机学院'},
-        {'name': '网络工程', 'description': '培养网络工程领域的高级人才', 'dept': '计算机学院'},
-        {'name': '信息管理与信息系统', 'description': '培养信息管理领域的高级人才', 'dept': '信息学院'},
-        {'name': '通信工程', 'description': '培养通信工程领域的高级人才', 'dept': '信息学院'},
-        {'name': '数学与应用数学', 'description': '培养数学领域的高级人才', 'dept': '数学学院'},
-        {'name': '统计学', 'description': '培养统计学领域的高级人才', 'dept': '数学学院'},
-        {'name': '物理学', 'description': '培养物理学领域的高级人才', 'dept': '物理学院'},
-        {'name': '应用物理学', 'description': '培养应用物理领域的高级人才', 'dept': '物理学院'},
-        {'name': '工商管理', 'description': '培养工商管理领域的高级人才', 'dept': '经济管理学院'},
-        {'name': '会计学', 'description': '培养会计学领域的高级人才', 'dept': '经济管理学院'},
-    ]
-    major_map = {}
-    for m in majors:
-        major = Major(name=m['name'], description=m['description'], department_id=dept_map[m['dept']].id)
-        db.session.add(major)
-        db.session.flush()
-        major_map[m['name']] = major
-
-    courses = [
-        {'name': '高等数学', 'description': '大学数学基础课程', 'major': '计算机科学与技术', 'credit': 6.0, 'semester': '第一学期'},
-        {'name': '高等数学', 'description': '大学数学基础课程', 'major': '软件工程', 'credit': 6.0, 'semester': '第一学期'},
-        {'name': '高等数学', 'description': '大学数学基础课程', 'major': '人工智能', 'credit': 6.0, 'semester': '第一学期'},
-        {'name': '高等数学', 'description': '大学数学基础课程', 'major': '网络工程', 'credit': 6.0, 'semester': '第一学期'},
-        {'name': '高等数学', 'description': '大学数学基础课程', 'major': '信息管理与信息系统', 'credit': 6.0, 'semester': '第一学期'},
-        {'name': '高等数学', 'description': '大学数学基础课程', 'major': '通信工程', 'credit': 6.0, 'semester': '第一学期'},
-        {'name': '线性代数', 'description': '线性代数基础课程', 'major': '计算机科学与技术', 'credit': 4.0, 'semester': '第一学期'},
-        {'name': '线性代数', 'description': '线性代数基础课程', 'major': '软件工程', 'credit': 4.0, 'semester': '第一学期'},
-        {'name': '线性代数', 'description': '线性代数基础课程', 'major': '人工智能', 'credit': 4.0, 'semester': '第一学期'},
-        {'name': '线性代数', 'description': '线性代数基础课程', 'major': '数学与应用数学', 'credit': 4.0, 'semester': '第一学期'},
-        {'name': 'Python编程', 'description': 'Python编程语言入门', 'major': '计算机科学与技术', 'credit': 3.0, 'semester': '第二学期'},
-        {'name': 'Python编程', 'description': 'Python编程语言入门', 'major': '软件工程', 'credit': 3.0, 'semester': '第二学期'},
-        {'name': 'Python编程', 'description': 'Python编程语言入门', 'major': '人工智能', 'credit': 3.0, 'semester': '第二学期'},
-        {'name': 'Python编程', 'description': 'Python编程语言入门', 'major': '信息管理与信息系统', 'credit': 3.0, 'semester': '第二学期'},
-        {'name': '数据结构', 'description': '数据结构与算法', 'major': '计算机科学与技术', 'credit': 4.0, 'semester': '第二学期'},
-        {'name': '数据结构', 'description': '数据结构与算法', 'major': '软件工程', 'credit': 4.0, 'semester': '第二学期'},
-        {'name': '数据结构', 'description': '数据结构与算法', 'major': '人工智能', 'credit': 4.0, 'semester': '第二学期'},
-        {'name': '数据结构', 'description': '数据结构与算法', 'major': '网络工程', 'credit': 4.0, 'semester': '第二学期'},
-        {'name': '计算机网络', 'description': '计算机网络原理与应用', 'major': '计算机科学与技术', 'credit': 4.0, 'semester': '第三学期'},
-        {'name': '计算机网络', 'description': '计算机网络原理与应用', 'major': '软件工程', 'credit': 4.0, 'semester': '第三学期'},
-        {'name': '计算机网络', 'description': '计算机网络原理与应用', 'major': '网络工程', 'credit': 4.0, 'semester': '第三学期'},
-        {'name': '操作系统', 'description': '操作系统原理与实现', 'major': '计算机科学与技术', 'credit': 4.0, 'semester': '第三学期'},
-        {'name': '操作系统', 'description': '操作系统原理与实现', 'major': '软件工程', 'credit': 4.0, 'semester': '第三学期'},
-        {'name': '数据库原理', 'description': '数据库系统原理与应用', 'major': '计算机科学与技术', 'credit': 4.0, 'semester': '第三学期'},
-        {'name': '数据库原理', 'description': '数据库系统原理与应用', 'major': '软件工程', 'credit': 4.0, 'semester': '第三学期'},
-        {'name': '数据库原理', 'description': '数据库系统原理与应用', 'major': '信息管理与信息系统', 'credit': 4.0, 'semester': '第三学期'},
-        {'name': '人工智能基础', 'description': '人工智能基本概念与方法', 'major': '人工智能', 'credit': 4.0, 'semester': '第三学期'},
-        {'name': '人工智能基础', 'description': '人工智能基本概念与方法', 'major': '计算机科学与技术', 'credit': 4.0, 'semester': '第四学期'},
-        {'name': '机器学习', 'description': '机器学习算法与实践', 'major': '人工智能', 'credit': 4.0, 'semester': '第四学期'},
-        {'name': '深度学习', 'description': '深度学习原理与应用', 'major': '人工智能', 'credit': 4.0, 'semester': '第四学期'},
-        {'name': '软件工程导论', 'description': '软件工程基本概念与方法', 'major': '软件工程', 'credit': 3.0, 'semester': '第二学期'},
-        {'name': '软件测试', 'description': '软件测试方法与技术', 'major': '软件工程', 'credit': 3.0, 'semester': '第四学期'},
-        {'name': '软件项目管理', 'description': '软件项目管理方法', 'major': '软件工程', 'credit': 3.0, 'semester': '第五学期'},
-        {'name': '计算机组成原理', 'description': '计算机硬件组成原理', 'major': '计算机科学与技术', 'credit': 4.0, 'semester': '第二学期'},
-        {'name': '离散数学', 'description': '离散数学基础', 'major': '计算机科学与技术', 'credit': 4.0, 'semester': '第一学期'},
-        {'name': '离散数学', 'description': '离散数学基础', 'major': '软件工程', 'credit': 4.0, 'semester': '第一学期'},
-        {'name': '概率论与数理统计', 'description': '概率论与数理统计基础', 'major': '计算机科学与技术', 'credit': 4.0, 'semester': '第二学期'},
-        {'name': '概率论与数理统计', 'description': '概率论与数理统计基础', 'major': '人工智能', 'credit': 4.0, 'semester': '第二学期'},
-        {'name': '概率论与数理统计', 'description': '概率论与数理统计基础', 'major': '统计学', 'credit': 4.0, 'semester': '第二学期'},
-        {'name': '信号与系统', 'description': '信号与系统分析', 'major': '通信工程', 'credit': 4.0, 'semester': '第二学期'},
-        {'name': '通信原理', 'description': '通信原理与技术', 'major': '通信工程', 'credit': 4.0, 'semester': '第三学期'},
-        {'name': '运筹学', 'description': '运筹学方法与应用', 'major': '工商管理', 'credit': 3.0, 'semester': '第三学期'},
-        {'name': '管理学原理', 'description': '管理学基本原理', 'major': '工商管理', 'credit': 3.0, 'semester': '第一学期'},
-        {'name': '会计基础', 'description': '会计学基础', 'major': '会计学', 'credit': 3.0, 'semester': '第一学期'},
-        {'name': '中级财务会计', 'description': '中级财务会计', 'major': '会计学', 'credit': 4.0, 'semester': '第三学期'},
-    ]
-    for c in courses:
-        course = Course(name=c['name'], description=c['description'], major_id=major_map[c['major']].id,
-                        credit=c['credit'], semester=c['semester'])
-        db.session.add(course)
-
-    admin = User(username='admin', email='admin@exam.com', role=RoleEnum.TEACHER)
-    admin.set_password('admin123')
-    db.session.add(admin)
-
-    teacher = User(username='teacher', email='teacher@exam.com', role=RoleEnum.TEACHER)
-    teacher.set_password('teacher123')
-    db.session.add(teacher)
-
-    student = User(username='student', email='student@exam.com', role=RoleEnum.STUDENT)
-    student.set_password('student123')
-    db.session.add(student)
-
-    db.session.commit()
-    print('[DB] 初始化数据完成')
 
 
 # ── v7.32 学习架构内置框架 ─────────────────────────────────────────────
@@ -385,48 +296,154 @@ PLAN_FRAMEWORK_SEEDS = [
 ]
 
 
-def ensure_plan_frameworks():
-    """幂等内置学习架构模板：按标题判重，已存在则跳过；不覆盖用户改动。"""
+def _seed_key(seed):
+    """出厂种子的稳定锚点：分类|学科|标题 的哈希。
+
+    不用自增 id、也不用标题入库：标题会改（改文案后旧库对不上），而本函数只依赖
+    种子内容本身，任何环境算出的值一致，因此可作为「这一套出厂框架」的身份证。
+    """
+    raw = '%s|%s|%s' % (seed.get('category', ''), seed.get('subject', ''),
+                        seed.get('title', ''))
+    return 'fw-' + hashlib.sha1(raw.encode('utf-8')).hexdigest()[:16]
+
+
+def find_framework_seed(seed_key):
+    """按锚点反查出厂种子（「恢复内置」接口用）；代码里已删除该套则返回 None。"""
+    for seed in PLAN_FRAMEWORK_SEEDS:
+        if _seed_key(seed) == seed_key:
+            return seed
+    return None
+
+
+def create_framework(seed):
+    """按种子建一套内置学习架构（含学科目录补建），返回 PlanTemplate。
+
+    只写不提交，由调用方控事务；条目逐条 ORM 写入（镜像靠会话事件捕获）。
+    """
     from database.models import PlanTemplate, PlanTemplateItem, PlanSubject
 
-    created = 0
-    for seed in PLAN_FRAMEWORK_SEEDS:
-        if PlanTemplate.query.filter_by(is_builtin=True, title=seed['title']).first():
-            continue
-        subject = PlanSubject.query.filter_by(
-            category=seed['category'], name=seed['subject']).first()
-        if not subject:
-            subject = PlanSubject(name=seed['subject'][:50],
-                                  category=seed['category'], is_builtin=True)
-            db.session.add(subject)
-            db.session.flush()
-
-        total_minutes = sum(m.get('minutes', 600) for m in seed['modules'])
-        tpl = PlanTemplate(
-            title=seed['title'][:100],
-            description=seed.get('description'),
-            category=seed['category'],
-            subject_id=subject.id,
-            is_framework=True,
-            is_builtin=True,
-            template_type='unstructured',
-            visibility='public',
-            difficulty='medium',
-            target_hours=max(1, total_minutes // 60),
-            owner_id=None,
-        )
-        db.session.add(tpl)
+    subject = PlanSubject.query.filter_by(
+        category=seed['category'], name=seed['subject']).first()
+    if not subject:
+        subject = PlanSubject(name=seed['subject'][:50],
+                              category=seed['category'], is_builtin=True)
+        db.session.add(subject)
         db.session.flush()
-        for idx, m in enumerate(seed['modules'], start=1):
-            db.session.add(PlanTemplateItem(
-                template_id=tpl.id, item_type='module',
-                title=m['title'][:200], content=m['content'],
-                required=True, estimated_minutes=m.get('minutes', 600),
-                order_num=idx,
-            ))
+
+    total_minutes = sum(m.get('minutes', 600) for m in seed['modules'])
+    tpl = PlanTemplate(
+        title=seed['title'][:100],
+        description=seed.get('description'),
+        category=seed['category'],
+        subject_id=subject.id,
+        is_framework=True,
+        is_builtin=True,
+        seed_key=_seed_key(seed),
+        template_type='unstructured',
+        visibility='public',
+        difficulty='medium',
+        target_hours=max(1, total_minutes // 60),
+        owner_id=None,
+    )
+    db.session.add(tpl)
+    db.session.flush()
+    for idx, m in enumerate(seed['modules'], start=1):
+        db.session.add(PlanTemplateItem(
+            template_id=tpl.id, item_type='module',
+            title=m['title'][:200], content=m['content'],
+            required=True, estimated_minutes=m.get('minutes', 600),
+            order_num=idx,
+        ))
+    return tpl
+
+
+def ensure_plan_frameworks():
+    """幂等内置学习架构模板（v7.45 改为按 seed_key 判重）。
+
+    为什么不再是「按标题判重 + 内置不可编辑」：旧口径下改代码文案对已有库永远
+    不生效（标题存在即 continue），界面上又 403 改不动，48 个模块的正文对已部署
+    环境处于冻结态。现在：
+    - 先做一次「认锚」：存量无 seed_key 的内置行按标题补上锚点（标题在 14 套里唯一）；
+    - 此后按 seed_key 判重：教师编辑过的行（已本地化）不会被重复插一套，
+      新版本新增的框架能正常补种。
+    - v7.46：被教师删掉的出厂框架不再静默重灌——删除路由会把它的 seed_key 登进
+      运营参数 plan.retired_seed_keys（已退役名单），补种跳过这些锚点；否则「删了→
+      重启又出现」等于删了个寂寞，比报错更难解释。恢复出厂靠清空该名单。
+    """
+    from database.models import PlanTemplate
+
+    retired = set(retired_seed_keys())
+    changed = 0
+    # 1) 认锚：旧库存量内置行补 seed_key（幂等，只在第一遍有动作）
+    by_title = {s['title']: s for s in PLAN_FRAMEWORK_SEEDS}
+    orphans = PlanTemplate.query.filter(
+        PlanTemplate.is_builtin.is_(True),
+        PlanTemplate.seed_key.is_(None)).all()
+    for tpl in orphans:
+        seed = by_title.get((tpl.title or '').strip())
+        if seed is not None:
+            tpl.seed_key = _seed_key(seed)
+            changed += 1
+    claimed = len(orphans)
+
+    # 2) 按锚点补种（已存在即跳过，包括被教师本地化的那一行）
+    created = 0
+    skipped = 0
+    for seed in PLAN_FRAMEWORK_SEEDS:
+        key = _seed_key(seed)
+        if key in retired:
+            skipped += 1
+            continue
+        if PlanTemplate.query.filter_by(seed_key=key).first():
+            continue
+        create_framework(seed)
         created += 1
 
-    if created:
+    if created or changed:
         db.session.commit()
-        print(f'[DB] 已内置 {created} 个学习架构模板')
+        if created:
+            print(f'[DB] 已内置 {created} 个学习架构模板')
+        if claimed:
+            print(f'[DB] 已为 {changed} 个存量内置模板补上 seed_key 锚点')
+    if skipped:
+        print(f'[DB] {skipped} 套出厂框架已登记退役，本轮不补种（清空运营参数 '
+              'plan.retired_seed_keys 可恢复）')
     return created
+
+
+# plan.retired_seed_keys 的代码默认值：出厂框架默认全部在册（运营参数登记指向它）
+RETIRED_SEED_KEYS_DEFAULT = []
+
+
+def retired_seed_keys():
+    """已退役的出厂框架 seed_key 列表（库值优先，没覆盖时为空）。
+
+    存进 sys_config 而不是新增一张表：它本质是一个运营开关（哪些出厂内容不再提供），
+    形状就是一串字符串，而且能直接在管理页看见与清空。
+    """
+    from utils.sys_config import cfg
+    v = cfg('plan.retired_seed_keys', RETIRED_SEED_KEYS_DEFAULT)
+    if not isinstance(v, (list, tuple)):
+        return []
+    return [k for k in v if isinstance(k, str)]
+
+
+def retire_framework_seed(seed_key):
+    """登记某套出厂框架已退役（只写不提交，由调用方与删除同一事务）。"""
+    from utils.sys_config import set_cfg
+    keys = list(retired_seed_keys())
+    if seed_key and seed_key not in keys:
+        keys.append(seed_key)
+        set_cfg('plan.retired_seed_keys', keys)
+    return keys
+
+
+def unretire_framework_seed(seed_key):
+    """从退役名单里移除（恢复出厂时调用）；名单空了就直接撤掉覆盖行回到默认。"""
+    from utils.sys_config import set_cfg, unset_cfg
+    keys = [k for k in retired_seed_keys() if k != seed_key]
+    if not keys:
+        unset_cfg('plan.retired_seed_keys')
+        return []
+    set_cfg('plan.retired_seed_keys', keys)
+    return keys

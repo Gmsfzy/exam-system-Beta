@@ -111,7 +111,8 @@ const routes = [
       // 查看他人公开的学习报告（后端按 is_study_report_public 门控）
       { path: 'learning/report/:uid', name: 'StudyReportPublic', component: () => import('../views/StudyReport.vue'), meta: { module: 'learning' } },
       { path: 'learning/materials', name: 'MaterialLibrary', component: () => import('../views/MaterialLibrary.vue'), meta: { module: 'learning' } },
-      { path: 'learning/explore', name: 'ExploreSquare', component: () => import('../views/ExploreSquare.vue'), meta: { module: 'learning' } },
+      // v7.44 学习广场已下线（公开资料浏览入口收敛回资料库，证书/心得入口已归入各自菜单）：旧地址重定向，收藏链接不 404
+      { path: 'learning/explore', redirect: '/learning/materials', meta: { module: 'learning' } },
       { path: 'learning/user/:uid', name: 'LearningUserHome', component: () => import('../views/UserHome.vue'), meta: { module: 'learning' } },
       { path: 'learning/ai-governance', name: 'AiGovernance', component: () => import('../views/AiGovernance.vue'), meta: { module: 'learning', requiresTeacher: true } },
 

@@ -261,7 +261,7 @@
       </div>
       <div class="peer-toolbar">
         <span class="label" style="margin: 0">每份作业分配互评人数</span>
-        <el-input-number v-model="peerPer" :min="1" :max="5" size="small" />
+        <el-input-number v-model="peerPer" :min="1" :max="peerPerMax" size="small" />
         <el-button type="primary" size="small" :loading="peerDistributing" @click="distributePeer">
           生成 / 重新分配
         </el-button>
@@ -417,6 +417,7 @@ const discDialog = ref(false)
 const peerDialog = ref(false)
 const peerDistributing = ref(false)
 const peerPer = ref(2)
+const peerPerMax = ref(5)   // 上限同样跟运营参数走，不让页面自己长出一个 5
 const peerSummary = ref(null)
 const peerDeadline = ref(null)
 const peerWeightPercent = ref(0)
@@ -734,7 +735,25 @@ const submitGrade = async () => {
   }
 }
 
-onMounted(load)
+// 互评份数的初始值取后端生效值（v7.46）：以前这里写死 2 并且每次都把 2 发给后端，
+// 运营参数 homework.peer_review_slots 改多少都没人读。拿不到就沿用 2，不拦批改。
+const loadPeerDefaults = async () => {
+  try {
+    const res = await request.get('/api/system/configs')
+    const pick = k => (res.data.configs || []).find(c => c.key === k)
+    const slots = pick('homework.peer_review_slots')
+    const cap = pick('homework.peer_review_slots_max')
+    if (slots && Number.isInteger(slots.effective) && slots.effective >= 1) peerPer.value = slots.effective
+    if (cap && Number.isInteger(cap.effective) && cap.effective >= 1) peerPerMax.value = cap.effective
+  } catch (e) {
+    // 非关键路径：参数面板不可用时保持默认值即可
+  }
+}
+
+onMounted(() => {
+  load()
+  loadPeerDefaults()
+})
 </script>
 
 <style scoped>

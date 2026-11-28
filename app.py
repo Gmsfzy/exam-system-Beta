@@ -114,6 +114,7 @@ from api.community_routes import api_community_bp   # v5.29 社区中心 · Phas
 from api.stats_routes import api_stats_bp            # v6.1 首页公开统计（只读聚合，零鉴权）
 from api.notebook_routes import api_notebook_bp      # v6.6 代码笔记本（Jupyter 式分单元 + 持久 kernel）
 from api.lint_routes import api_lint_bp               # v7.31 报错标红（只读静态检查，不执行代码）
+from api.config_routes import api_config_bp            # v7.45 运营参数（sys_config 库值 > 代码默认）
 
 api_bps = [api_auth_bp,
            api_question_bp,
@@ -140,7 +141,8 @@ api_bps = [api_auth_bp,
            api_community_bp,   # v5.29 社区中心
            api_stats_bp,       # v6.1 首页公开统计
            api_notebook_bp,    # v6.6 代码笔记本
-           api_lint_bp]        # v7.31 报错标红
+           api_lint_bp,        # v7.31 报错标红
+           api_config_bp]      # v7.45 运营参数管理
 for bp in api_bps:
     # CSRF 由 security._smart_csrf_check 统一处理：Bearer token 请求自动豁免，其余强制校验
     app.register_blueprint(bp, url_prefix='/api')
@@ -461,6 +463,14 @@ def auto_end_expired_exams():
 
                 db.session.commit()
                 logger.info(f"Auto ended exam: {exam.id}")
+                # v7.46：超时收卷会批量抬出主观题待批改，提醒创建教师（内部按 24h 去重）；
+                # 收卷已提交成功，通知失败只记日志，不能反过来把收卷当成失败
+                try:
+                    from api.notification_routes import create_manual_grade_notification
+                    create_manual_grade_notification(exam)
+                except Exception:
+                    db.session.rollback()
+                    logger.exception("待批改提醒失败（非关键）exam_id=%s", exam.id)
             except sa_exc.IntegrityError:
                 db.session.rollback()
                 logger.warning(f"考试 {exam.id} 自动收卷时遇并发冲突（成绩已存在），已回滚，下轮重试")
@@ -579,7 +589,8 @@ def init_database():
             db.session.rollback()
             print(f'[DB] 机器人账号初始化失败: {e}')
 
-        # v7.32 幂等内置学习架构框架模板（按标题判重，不覆盖用户改动）
+        # v7.32 幂等内置学习架构框架模板；v7.45 起按 seed_key 判重（教师改过的已本地化行
+        # 不再被覆盖，新增/被删的出厂框架仍会补种），见 database/init_data.py
         try:
             from database.init_data import ensure_plan_frameworks
             ensure_plan_frameworks()
@@ -588,79 +599,30 @@ def init_database():
             print(f'[DB] 学习架构内置模板初始化失败: {e}')
 
         # 幂等数据修正（不影响结构，可重复执行）
+        # SQL 端过滤：只捞题型/难度含大写的行。原实现是 Question.query.all() 全表载入后
+        # 在 Python 里逐行判，题库增长时启动开销线性上升（《更新日志》v3.3 声称已改
+        # SQL 过滤但当时只落了 Course 那半，此处补齐）。
         try:
             from database.models import Question
-            fixed = 0
-            for q in Question.query.all():
-                changed = False
-                if q.type and q.type != q.type.lower():
+            from sqlalchemy import func, or_
+            pending = Question.query.filter(or_(
+                Question.type != func.lower(Question.type),
+                Question.difficulty != func.lower(Question.difficulty)
+            )).all()
+            for q in pending:
+                if q.type:
                     q.type = q.type.lower()
-                    changed = True
-                if q.difficulty and q.difficulty != q.difficulty.lower():
+                if q.difficulty:
                     q.difficulty = q.difficulty.lower()
-                    changed = True
-                if changed:
-                    fixed += 1
-            if fixed > 0:
+            if pending:
                 db.session.commit()
-                print(f'[DB] 已修正 {fixed} 道题目的题型/难度值为小写')
+                print(f'[DB] 已修正 {len(pending)} 道题目的题型/难度值为小写')
         except Exception:
             db.session.rollback()
 
-        course_credit_mapping = {
-            '计算机导论': 2.0, '人工智能导论': 2.0, '程序设计基础': 3.0,
-            'Python编程': 3.0, 'C语言程序设计': 3.0, 'C++程序设计': 3.0,
-            'Java程序设计': 3.0, '数据结构': 4.0, '算法设计': 4.0,
-            '算法分析': 3.0, '操作系统': 4.0, '计算机组成原理': 4.0,
-            '计算机体系结构': 3.0, '数据库原理': 4.0, '数据库系统': 3.0,
-            '软件工程': 3.0, '软件测试': 2.0, '软件测试技术': 2.0,
-            '计算机网络': 4.0, '信息安全': 3.0, '网络安全': 3.0,
-            '人工智能': 3.0, '机器学习': 4.0, '深度学习': 3.0,
-            '数据挖掘': 3.0, '大数据技术': 3.0, '云计算': 3.0,
-            '物联网': 3.0, '前端开发': 3.0, '后端开发': 3.0,
-            '移动开发': 3.0, '离散数学': 3.0, '数字逻辑': 3.0,
-            '编译原理': 3.0, '电路原理': 4.0, '模拟电子技术': 4.0,
-            '数字电子技术': 4.0, '信号与系统': 4.0, '数字信号处理': 4.0,
-            '通信原理': 4.0, '电磁场理论': 4.0, '集成电路设计': 4.0,
-            '电机学': 4.0, '电力系统分析': 4.0, '自动控制原理': 4.0,
-            '工程制图': 3.0, '机械原理': 4.0, '机械设计': 4.0,
-            '材料力学': 4.0, '理论力学': 4.0, '结构力学': 4.0,
-            '土力学': 3.0, '混凝土结构': 4.0, '无机化学': 4.0,
-            '有机化学': 4.0, '分析化学': 4.0, '物理化学': 4.0,
-            '化工原理': 4.0, '高等数学': 6.0, '线性代数': 3.0,
-            '概率论与数理统计': 3.0, '大学物理': 4.0, '量子力学': 4.0,
-            '生物化学': 4.0, '微观经济学': 3.0, '宏观经济学': 3.0,
-            '管理学原理': 3.0, '会计学': 3.0, '金融学': 3.0,
-            '统计学': 3.0, '运筹学': 3.0, '法理学': 3.0,
-            '民法学': 4.0, '刑法学': 4.0, '大学英语': 4.0,
-            '体育': 1.0, '光纤通信': 3.0, '微波技术': 3.0,
-            '数字通信': 3.0, '移动通信': 3.0, '设计模式': 2.0,
-            '软件工程导论': 2.0, '软件架构': 3.0, '需求工程': 2.0,
-        }
-
-        def get_course_credit(course_name):
-            if course_name in course_credit_mapping:
-                return course_credit_mapping[course_name]
-            for key, credit in course_credit_mapping.items():
-                if key in course_name or course_name in key:
-                    return credit
-            return 3.0
-
-        try:
-            from database.models import Course
-            from sqlalchemy import or_
-            # 同样 SQL 端过滤：只处理学分未设置（NULL/0）的课程
-            pending_courses = Course.query.filter(
-                or_(Course.credit.is_(None), Course.credit == 0)
-            ).all()
-            for course in pending_courses:
-                course.credit = get_course_credit(course.name)
-            if pending_courses:
-                db.session.commit()
-                print(f'[DB] 已为 {len(pending_courses)} 门课程自动设置学分')
-        except Exception as e:
-            db.session.rollback()
-            print(f'[DB] 设置课程学分时出错: {e}')
+    # v7.45 起「学分映射启动批量回填」已移出启动路径：经验值表对已有库是空转，
+    # 且模糊匹配会给出与教师填写冲突的建议值。改为建课时的建议值，见
+    # utils/course_defaults.py 与四条建课路径（course/learning/question/ai routes）。
 
 # ── 启动装配（幂等）：建库/迁移 + 后台调度线程 ─────────────────────────────
 # 原仅随 `python app.py`（__main__）执行；若改用 `flask run`、gunicorn/waitress 以
@@ -702,13 +664,13 @@ def bootstrap_app():
     with _boot_lock:
         if _boot_done.is_set():
             return
-        # v7.4：镜像事件先于任何写操作挂上（init_database 自身也会提交，如课程学分
-        # 自动填充），register_events 幂等且不依赖应用上下文；主库为 SQLite 时
+        # v7.4：镜像事件先于任何写操作挂上（init_database 自身也会提交，如机器人账号
+        # 与内置模板补种），register_events 幂等且不依赖应用上下文；主库为 SQLite 时
         # mirror_enabled() 直接为 False，整条链路空转，原有部署行为不变。
         from utils import sqlite_mirror
         sqlite_mirror.register_events()
         init_database()
-        # 基线必须在 init_database 之后抓：启动自身会提交（机器人账号、学分补齐），
+        # 基线必须在 init_database 之后抓：启动自身会提交（机器人账号、内置模板），
         # 那些写在 PG 侧早就存在，当成「老师侧新增」归并回去只会撞主键
         with app.app_context():
             _capture_offline_baseline()
