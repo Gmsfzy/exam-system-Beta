@@ -2,7 +2,7 @@
   <div class="study-plan-workbench">
     <div class="page-header">
       <div>
-        <h1 class="page-title">学习规划</h1>
+        <h1 class="page-title">AI 主题规划</h1>
         <p class="page-subtitle">自定义学习主题 · AI 生成计划与建议 · 确认后一键应用为你的学习计划</p>
       </div>
       <el-radio-group v-model="mode" class="mode-switch">

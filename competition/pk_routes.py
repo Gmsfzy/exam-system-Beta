@@ -190,8 +190,8 @@ def _settle_battle(battle, now=None):
     if not (both_done or timed_out):
         return False
 
-    # CAS：仅当 status 仍为 playing 时才授予结算权（与 award_timed_competition 的
-    # points_settled CAS 同思路，防止并发重复发积分）
+    # CAS：仅当 status 仍为 playing 时才授予结算权（防并发重复发积分；
+    # 限时赛侧 v7.50 改走 ledger 逐人幂等键 comp-settle:{comp}:{uid}）
     claimed = PkBattle.query.filter(
         PkBattle.id == battle.id,
         PkBattle.status == PkBattleStatusEnum.PLAYING,

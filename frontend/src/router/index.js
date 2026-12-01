@@ -88,13 +88,15 @@ const routes = [
       { path: 'learning/certificates', name: 'Certificates', component: () => import('../views/CertificateView.vue'), meta: { module: 'learning' } },
       { path: 'learning/certificates/:kind/:id', name: 'CertificateDetail', component: () => import('../views/CertificateView.vue'), meta: { module: 'learning' } },
       // v7.19 证书广场：全站公开证书卡片墙（他人公开的那部分走脱敏视图，不展示编号与佐证）
-      { path: 'learning/cert-square', name: 'CertificateSquare', component: () => import('../views/CertificateSquare.vue'), meta: { module: 'learning' } },
+      // v7.52 入口合并：广场并入「证书中心」的 ?tab=square 分区，旧地址保留重定向不 404
+      { path: 'learning/cert-square', redirect: '/learning/certificates?tab=square', meta: { module: 'learning' } },
       { path: 'learning/paths', name: 'MajorPaths', component: () => import('../views/MajorPathsView.vue'), meta: { module: 'learning' } },
       // v7.21 学习规划仓：专业课程库 + 模板库，一键生成个人学习路径
       { path: 'learning/repository', name: 'PlanRepository', component: () => import('../views/PlanRepository.vue'), meta: { module: 'learning' } },
       { path: 'learning/paths/:id', name: 'PathDetail', component: () => import('../views/PathDetailView.vue'), meta: { module: 'learning' } },
       { path: 'learning/node/:nodeId', name: 'NodeLearn', component: () => import('../views/NodeLearnView.vue'), meta: { module: 'learning' } },
-      { path: 'learning/graph', name: 'KnowledgeGraph', component: () => import('../views/KnowledgeGraphView.vue'), meta: { module: 'learning' } },
+      // v7.49 知识图谱已结合进「我的知识点」第三视图；旧 /learning/graph 改 redirect（保留 path_id 等 query），历史深链不断
+      { path: 'learning/graph', name: 'KnowledgeGraph', redirect: to => ({ path: '/learning/my-knowledge', query: { ...to.query, mode: 'graph' } }), meta: { module: 'learning' } },
       { path: 'learning/wrong', name: 'WrongNotebook', component: () => import('../views/WrongNotebook.vue'), meta: { module: 'learning' } },
       { path: 'learning/notes', name: 'StudyNotes', component: () => import('../views/StudyNotes.vue'), meta: { module: 'learning' } },
       // v7.19 学习心得：固定三段（感悟与收获 / 心得与总结 / 反思创造）+ 周期归档

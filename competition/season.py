@@ -14,7 +14,7 @@ from competition.gamification import (
 
 
 def ensure_seasons():
-    """确保当前赛季存在并归档所有过期赛季；在读接口入口调用"""
+    """确保当前赛季存在并归档所有过期赛季；由 utils/scheduler 后台线程周期驱动"""
     now_key = current_season()
     meta = SeasonMeta.query.filter_by(season=now_key).first()
     if meta is None:
@@ -32,14 +32,23 @@ def archive_season(season):
     # 1. 预结算该赛季内未结算的限时赛，保证快照数据完整
     settle_pending_competitions()
 
-    # 2. CAS 抢锁：抢到才继续（SQLite 写锁串行，天然防并发）
-    rowcount = db.session.execute(
-        db.text('UPDATE season_meta SET archived = 1, archived_at = :at '
-                'WHERE season = :s AND archived = 0'),
-        {'at': utcnow(), 's': season}).rowcount
+    # 2. 抢锁：行级锁 + 对象级赋值，抢到才继续（v7.50）
+    #   ① 方言安全：PG 的 BOOLEAN 与整数 0/1 之间没有隐式转换，旧裸 SQL 写字面量
+    #      `archived = 1 / = 0` 在主库直接抛「操作符不存在: boolean = integer」，
+    #      赛季归档在 PG 上从未成功过（SQLite 把 Boolean 存成 INTEGER 才掩盖了它）。
+    #   ② 镜像可达：utils/sqlite_mirror 的捕获层只走 after_flush 的 new/dirty/deleted。
+    #      实测两种“看起来像 ORM”的写法都捕获不到：`session.execute(db.text(...))` 与
+    #      `Query.update()`（批量 UPDATE 不进 dirty，v7.50 真机踏过：PG 已归档、镜像仍为旧值）。
+    #      必须改对象属性再 commit，交付给无 PG 机器的镜像才能实时追平。
+    #   并发：PG 下 with_for_update 行锁串行化，抢锁失败方重读会看到 archived=True；
+    #   SQLite 写入本就串行，无需行锁。
+    meta = (SeasonMeta.query.filter_by(season=season, archived=False)
+            .with_for_update().first())
+    if meta is None:
+        return False  # 不存在或已被归档（含并发下被其他请求抢走）
+    meta.archived = True
+    meta.archived_at = utcnow()
     db.session.commit()
-    if rowcount != 1:
-        return False  # 已被其他请求归档
 
     try:
         # 3. 该赛季全部档案按积分排名（同分先到者前），批量写快照
@@ -74,7 +83,13 @@ def archive_season(season):
         return True
     except Exception:
         db.session.rollback()
-        # 并发撞唯一约束：重查确认是否已被归档
+        # 并发撞唯一约束：重查确认是否已被归档。
+        # 注：抢锁的 commit 在上面已成功，此后 rollback 只会丢掉快照/勋章，
+        # archived 位留着 —— 重查为真即对外报成功，因此「归档了但没快照」在
+        # 库里看不出差别，事后也无法据此判断当初是否走过这条分支（v7.50 真库
+        # 实测 2026-10 / 2026-11 都是 archived=True 而 season_archive 0 行，其
+        # 直接原因是那两季 user_points_profile 本就没有行、快照理应为空，与
+        # 异常路径留下的形状一模一样，故只能靠日志而非库面状态区分）。
         meta = SeasonMeta.query.filter_by(season=season).first()
         if meta and meta.archived:
             return True

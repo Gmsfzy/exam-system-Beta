@@ -1,12 +1,20 @@
 <template>
   <div class="kg-wrapper">
     <div ref="containerRef" v-show="nodes.length > 0" class="kg-container" :style="{ height }"></div>
+    <div v-if="tip" class="kg-tip" :style="{ left: tip.x + 'px', top: tip.y + 'px' }">
+      <div class="tip-name">{{ tip.name }}</div>
+      <div v-if="tip.pct != null" class="tip-row">掌握度 {{ tip.pct }}%{{ tip.status ? ' · ' + tip.status : '' }}</div>
+      <div v-if="tip.chapter" class="tip-row">章节：{{ tip.chapter }}</div>
+      <div v-if="tip.difficulty" class="tip-row">难度：{{ tip.difficulty }}</div>
+      <div v-if="tip.risk" class="tip-row tip-risk">⚠ 已有时日未温习</div>
+    </div>
     <div v-if="nodes.length === 0" class="kg-empty" :style="{ height }">
       <div class="kg-empty-icon">
         <el-icon :size="30" color="#06b6d4"><Share /></el-icon>
       </div>
       <p>暂无图谱数据</p>
-      <span v-if="editable">请先创建知识点，再在知识点之间建立关系边</span>
+      <span v-if="emptyHint">{{ emptyHint }}</span>
+      <span v-else-if="editable">请先创建知识点，再在知识点之间建立关系边</span>
       <span v-else>该范围内还没有知识点或关系</span>
     </div>
   </div>
@@ -15,6 +23,7 @@
 <script setup>
 import { ref, onMounted, onBeforeUnmount, watch } from 'vue'
 import cytoscape from 'cytoscape'
+import { difficultyLabel } from '../utils/enums'
 
 const props = defineProps({
   nodes: { type: Array, default: () => [] },       // [{id,name,description,difficulty,chapter_id,chapter_name}]
@@ -24,10 +33,13 @@ const props = defineProps({
   highlightIds: { type: Array, default: () => [] }, // 高亮的知识点 id（如已掌握）
   editable: { type: Boolean, default: false },
   mastery: { type: Boolean, default: false },        // 掌握度着色模式（节点带 mastery/decay_risk 字段）
+  emptyHint: { type: String, default: '' },          // 宿主给出的更具体空态引导（优先于通用文案）
+  ownership: { type: Boolean, default: false },      // 掌握模式下区分「我的」与「仅范围内的」
 })
 const emit = defineEmits(['node-tap', 'edge-tap', 'background-tap'])
 
 const containerRef = ref(null)
+const tip = ref(null)
 let cy = null
 let themeObserver = null
 
@@ -46,9 +58,48 @@ function masteryColor(n) {
 
 const isDark = () => document.documentElement.classList.contains('dark')
 
+// 标签长度随规模分档。不这么做的代价已实测两次：全名标签宽（~100px）与
+// idealEdgeLength 同量级，5 个节点就会 2 对重叠、25 个节点 11 对重叠；
+// 面拉大间距只会让 fit 把字缩得更小（文本随缩放同比变化，相对拥挤度不变）。
+// 所以密集图只给「值得看的节点」留名，其余靠 hover 气泡补回完整信息。
+const LABEL_MAX_DENSE = 5
+// 稀疏态不截名（0 = 不限长）：实测 5 节点力导向已经 0 重叠，12 字封顶只会把
+// 「<script setup>语法糖应用」这种长名切成「<script setu…」，读不懂又补不回信息；
+// 长名交给 text-wrap: wrap + text-max-width 换行显示。
+const LABEL_MAX_LOOSE = 0
+
+function nodeLabel(n, dense, labeled) {
+  if (dense && props.ownership && !labeled) return ''   // 全专业态：只给「我的」节点写名字
+  const raw = (n.name || `#${n.id}`).trim()
+  const max = dense ? LABEL_MAX_DENSE : LABEL_MAX_LOOSE
+  const short = max > 0 && raw.length > max ? `${raw.slice(0, max)}…` : raw
+  if (!props.mastery) return short
+  if (dense) return short                              // 密集态不拼第二行，百分比走气泡
+  return `${short}\n${Math.round(n.mastery ?? 0)}%`
+}
+
+const STATUS_TEXT = { mastered: '已掌握', learning: '学习中', untouched: '未学习' }
+
+function showTip(ele) {
+  const n = ele.data('raw')
+  if (!n || !containerRef.value) return
+  const p = ele.renderedPosition()
+  tip.value = {
+    x: Math.max(8, p.x + 14),
+    y: Math.max(8, p.y + 10),
+    name: n.name || `#${n.id}`,
+    pct: props.mastery ? Math.round(n.mastery ?? 0) : null,
+    status: props.mastery ? (STATUS_TEXT[n.level_status] || '') : '',
+    chapter: n.chapter_name || '',
+    difficulty: difficultyLabel(n.difficulty) || '',
+    risk: !!n.decay_risk,
+  }
+}
+
 // 按关联度（边数）计算节点尺寸：38px 起步，每多一条边 +3，封顶 62px
 function buildElements() {
   const highlight = new Set(props.highlightIds)
+  const dense = props.nodes.length > 12
   const deg = {}
   props.edges.forEach(e => {
     if (e.source == null || e.target == null) return
@@ -68,12 +119,15 @@ function buildElements() {
       if (props.mastery && (n.mastery ?? 0) === 0) cls.push('unlearned')
       if (highlight.has(n.id)) cls.push('hl')
       if (riskEdge) cls.push('risk')
+      if (props.mastery && props.ownership) cls.push(n.is_mine ? 'mine' : 'foreign')
+      const mineNode = props.mastery && props.ownership && n.is_mine
       return {
         data: {
           id: `kp-${n.id}`,
-          name: n.name,
+          name: nodeLabel(n, dense, mineNode),
           color: fill,
-          size: 38 + Math.min(d, 8) * 3,
+          // 密集图节点缩一号，给标签腾横向空间（38/62 → 26/44）
+          size: dense ? 26 + Math.min(d, 8) * 2.2 : 38 + Math.min(d, 8) * 3,
           raw: n,
         },
         classes: cls.join(' '),
@@ -95,15 +149,24 @@ function buildElements() {
 
 function getLayout() {
   if (props.layout === 'breadthfirst') {
-    return { name: 'breadthfirst', directed: true, spacingFactor: 1.2, padding: 30, animate: true, animationDuration: 400 }
+    return { name: 'breadthfirst', directed: true, spacingFactor: props.nodes.length > 12 ? 1.8 : 1.2,
+      padding: 30, animate: true, animationDuration: 400 }
   }
   if (props.layout === 'circle') {
     return { name: 'circle', spacingFactor: 1.15, padding: 30, animate: true, animationDuration: 400 }
   }
+  // 力导向间距按节点规模自适应：真库实测 25 节点 / 27 边时，固定
+  // spacingFactor 1.1 + nodeRepulsion 9000 会把四个不连通子图挤成一堆、
+  // 两行标签互相叠字完全不可读（v7.51 点测回报“标签严重重叠”）。
+  const count = props.nodes.length
+  const dense = count > 12
   return {
-    name: 'cose', padding: 30, animate: true, animationDuration: 450,
-    randomize: true, spacingFactor: 1.1, idealEdgeLength: () => 130,
-    nodeOverlap: 24, nodeRepulsion: () => 9000,
+    name: 'cose', padding: 40, animate: true, animationDuration: 450,
+    randomize: true, fit: true,
+    spacingFactor: dense ? 1.8 : 1.4,
+    idealEdgeLength: () => (dense ? 200 : 240),
+    nodeOverlap: dense ? 60 : 40,
+    nodeRepulsion: () => (dense ? 60000 : 30000),
   }
 }
 
@@ -154,12 +217,13 @@ const render = () => {
           'underlay-opacity': 0,
           'underlay-padding': 10,
           color: labelColor,
-          'font-size': 12,
+          'font-size': 11,
           'font-weight': 600,
           'text-valign': 'bottom',
-          'text-margin-y': 7,
+          'text-margin-y': 6,
           'text-wrap': 'wrap',
-          'text-max-width': 96,
+          'text-max-width': 150,
+          'text-opacity': 1,
           'text-background-color': labelBg,
           'text-background-opacity': 1,
           'text-background-padding': 3,
@@ -182,6 +246,19 @@ const render = () => {
         // 遗忘风险优先于高亮：同特异性下靠级联顺序覆盖上面那条描边
         selector: 'node.risk',
         style: { 'border-width': 3.5, 'border-color': '#ef4444' },
+      },
+      {
+        // 归属分层（v7.51）：「我的」节点青色描边，非我的淡到能看出拓扑但不抢读
+        selector: 'node.mine',
+        style: { 'border-width': 4, 'border-color': ACCENT },
+      },
+      {
+        selector: 'node.foreign',
+        style: {
+          'background-opacity': 0.3,
+          'text-opacity': 0.45,
+          'border-width': 1.5,
+        },
       },
       {
         selector: 'node.node-focus',
@@ -255,13 +332,25 @@ const render = () => {
   cy.on('tap', 'edge', evt => emit('edge-tap', evt.target.data('raw')))
   cy.on('tap', evt => { if (evt.target === cy) emit('background-tap') })
 
+  // 布局结束后重新 fit：容器高度由宿主固定（600px），而力导向铺开的边界
+  // 常常超出可视区，真库实测节点落在画布下方被裁，首屏看起来像“空图”（v7.51）。
+  // 用 on 而非 one：切布局后还要再 fit 一次（one 只吃首次 layoutstop）。
+  cy.on('layoutstop', () => {
+    if (!cy) return
+    cy.fit(undefined, 36)
+    if (cy.zoom() > 1) cy.zoom(1)
+    cy.center()
+  })
+
   // hover 高亮：节点聚焦邻域、边加粗着色，光标跟随
   cy.on('mouseover', 'node', evt => {
     focusNeighborhood(evt.target)
+    showTip(evt.target)
     containerRef.value.style.cursor = 'pointer'
   })
   cy.on('mouseout', 'node', () => {
     clearFocus()
+    tip.value = null
     containerRef.value.style.cursor = ''
   })
   cy.on('mouseover', 'edge', evt => {
@@ -281,7 +370,12 @@ const render = () => {
 
 // 数据变化重建图谱；布局切换只重跑布局（保留已拖动的位置意义不大，直接重排）
 watch(() => [props.nodes, props.edges, props.highlightIds], render, { deep: true })
-watch(() => props.layout, () => { if (cy && props.nodes.length) cy.layout(getLayout()).run() })
+// 切布局后同样要 fit：力导向铺开 25 个节点时边界远超 600px 容器，不 fit 的话
+// 层次布局会把上下两层直接裁掉（v7.51 点测第二轮的节点被裁就是这个原因）
+watch(() => props.layout, () => {
+  if (!cy || !props.nodes.length) return
+  cy.layout(getLayout()).run()
+})
 
 // 主题切换（明/暗）时重渲染，保证边与文字颜色随主题变化
 const startThemeWatch = () => {
@@ -302,6 +396,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   if (themeObserver) themeObserver.disconnect()
   window.removeEventListener('resize', onResize)
+  tip.value = null
   if (cy) { cy.destroy(); cy = null }
 })
 </script>
@@ -311,6 +406,32 @@ onBeforeUnmount(() => {
   position: relative;
   width: 100%;
 }
+
+/* hover 气泡：标签被截短后，完整名称/章节/难度在这里补回 */
+.kg-tip {
+  position: absolute;
+  z-index: 6;
+  pointer-events: none;
+  max-width: 260px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: var(--bg-card, #fff);
+  border: 1px solid var(--border-color, #e2e8f0);
+  box-shadow: 0 6px 18px rgba(15, 23, 42, 0.14);
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.tip-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+  margin-bottom: 2px;
+  word-break: break-all;
+}
+
+.tip-row { color: var(--text-muted); }
+.tip-risk { color: #ef4444; }
 
 .kg-container {
   width: 100%;

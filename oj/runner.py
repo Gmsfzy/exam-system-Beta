@@ -39,6 +39,29 @@ def _minimal_env():
     return {k: os.environ[k] for k in _ENV_ALLOW if k in os.environ}
 
 
+def _quiet_child_errors():
+    """让子进程崩溃时直接交回异常退出码，不弹 Windows 错误报告对话框（非 Windows 空操作）。
+
+    v7.50：C/C++ 题解触发除零、越界等硬件异常时，Windows 会拉起 WerFault.exe 弹窗吊住
+    子进程——管道不关闭、退出码拿不到，`communicate` 只能等到超时，判分因此把 RE
+    （运行错误）误报成 TLE（超时）。实测：链接期参数 `--disable-exception-dialog` 本机
+    mingw ld 不认；父进程 SetErrorMode 后立即从 5.2s 超时被强杀变为 0.06s 返回
+    0xC0000094（整数除零），WER 弹窗进程也不再出现。错误模式由子进程继承父进程，
+    故只需在 spawn 前设置；调用量级为微秒，不成对恢复也不影响业务（屏蔽的只是弹窗 UI，
+    对服务端代码本就有百害无一利）。
+    """
+    if os.name != 'nt':
+        return
+    try:
+        import ctypes
+        kernel32 = ctypes.windll.kernel32
+        mask = 0x0001 | 0x0002 | 0x8000  # FAILCRITICALERRORS | NOGPFAULTERRORBOX | NOOPENFILEERRORBOX
+        if kernel32.GetErrorMode() & mask != mask:
+            kernel32.SetErrorMode(kernel32.GetErrorMode() | mask)
+    except Exception:
+        pass  # 非关键路径：拿不到 kernel32 也不能拖累判分主流程
+
+
 def check_code(code):
     """静态防呆检查：命中危险模式返回原因字符串，干净返回 None。"""
     if not code or not code.strip():
@@ -91,6 +114,7 @@ def run_python(code, stdin='', timeout=5.0):
         kwargs = {}
         if os.name == 'nt':
             kwargs['creationflags'] = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+            _quiet_child_errors()
         try:
             proc = subprocess.Popen(
                 [sys.executable, '-I', script],

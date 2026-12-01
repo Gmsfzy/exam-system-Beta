@@ -39,7 +39,7 @@
         <el-tag v-if="s.status === 'completed'" type="success" size="small">已完成</el-tag>
         <el-tag v-else type="warning" size="small">进行中</el-tag>
         <span>{{ s.questions_count }} 题</span>
-        <span v-if="s.score_ratio !== undefined">正确率 {{ (s.score_ratio * 100).toFixed(1) }}%</span>
+        <span v-if="s.status === 'completed' && s.score_ratio != null">正确率 {{ (s.score_ratio * 100).toFixed(1) }}%</span>
         <span>{{ formatTime(s.total_time_sec) }}</span>
       </div>
       <div class="h-time">{{ s.start_time }}</div>

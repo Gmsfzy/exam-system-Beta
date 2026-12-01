@@ -104,7 +104,12 @@
             <span class="v-owner" v-if="viewer.owner">· {{ viewer.owner.username }}</span>
             <span class="v-time">{{ fmtTime(viewer.updated_at) }}</span>
           </div>
-          <div v-for="(label, key) in (viewer.section_labels || SECTION_LABELS)" :key="key" class="v-section">
+          <!-- 论文段多：顶部紧凑目录，点一段直达对应正文（阅读窗口可滚动/缩放） -->
+          <div v-if="isPaper" class="v-toc">
+            <button v-for="(label, key, i) in (viewer.section_labels || SECTION_LABELS)" :key="key"
+                    type="button" class="v-toc-chip" @click="scrollToSection(key)">{{ i + 1 }}. {{ label }}</button>
+          </div>
+          <div v-for="(label, key) in (viewer.section_labels || SECTION_LABELS)" :key="key" :id="`vsec-${key}`" class="v-section">
             <div class="v-sec-head">
               <span class="v-sec-title">{{ label }}</span>
               <span v-if="!viewer[key]" class="v-sec-empty">这一段还没写</span>
@@ -161,48 +166,85 @@
 
       <div class="editor-shell">
         <div class="editor-body" :style="editorBodyStyle">
-          <el-form :model="editor" label-position="top" class="editor-form">
-            <el-form-item label="标题">
-              <el-input v-model="editor.title" :placeholder="isPaper ? '留空会命名为「学术论文」' : '留空会按周期自动起名'" maxlength="200" show-word-limit />
-            </el-form-item>
-            <div v-if="!isPaper" class="period-grid">
-              <el-form-item label="周期类型">
-                <el-select v-model="editor.period_type" style="width: 100%">
-                  <el-option v-for="(label, k) in PERIOD_LABELS" :key="k" :label="label" :value="k" />
+          <!-- 论文：标题常驻，七段折叠为标签页一次专写一段，标签/附件收进末尾「信息」页 -->
+          <template v-if="isPaper">
+            <el-form :model="editor" label-position="top" class="editor-form">
+              <el-form-item label="标题">
+                <el-input v-model="editor.title" placeholder="留空会命名为「学术论文」" maxlength="200" show-word-limit />
+              </el-form-item>
+            </el-form>
+            <el-tabs v-model="activeSec" type="border-card" class="sec-tabs">
+              <el-tab-pane v-for="(label, key, i) in SECTION_LABELS" :key="key" :name="key">
+                <template #label>
+                  <span class="sec-tab-label">
+                    <span class="sec-tab-num">{{ i + 1 }}</span>{{ label }}
+                    <span v-if="editor[key]" class="sec-tab-dot" title="这段已写"></span>
+                  </span>
+                </template>
+                <p class="sec-tab-hint">{{ SECTION_HINT[key] }}</p>
+                <MdField v-model="editor[key]" :min-rows="10" :max-rows="18" :maxlength="4000" />
+              </el-tab-pane>
+              <el-tab-pane name="__meta" label="标签 · 附件">
+                <el-form :model="editor" label-position="top" class="editor-form">
+                  <el-form-item label="标签">
+                    <el-select v-model="editor.tags" multiple filterable allow-create default-first-option
+                               placeholder="输入后回车创建，最多 8 个" style="width: 100%">
+                      <el-option v-for="t in allTags" :key="t" :label="t" :value="t" />
+                    </el-select>
+                  </el-form-item>
+                  <el-form-item label="附件（可选）">
+                    <AttachmentEditor v-model="editor.attachments" />
+                  </el-form-item>
+                </el-form>
+              </el-tab-pane>
+            </el-tabs>
+          </template>
+
+          <!-- 心得：三段量小，沿用标题+周期+标签+附件再纵向堆叠的原布局 -->
+          <template v-else>
+            <el-form :model="editor" label-position="top" class="editor-form">
+              <el-form-item label="标题">
+                <el-input v-model="editor.title" placeholder="留空会按周期自动起名" maxlength="200" show-word-limit />
+              </el-form-item>
+              <div class="period-grid">
+                <el-form-item label="周期类型">
+                  <el-select v-model="editor.period_type" style="width: 100%">
+                    <el-option v-for="(label, k) in PERIOD_LABELS" :key="k" :label="label" :value="k" />
+                  </el-select>
+                </el-form-item>
+                <el-form-item label="日期范围">
+                  <el-date-picker v-model="editor.range" type="daterange" value-format="YYYY-MM-DD"
+                                  start-placeholder="起始日" end-placeholder="结束日" style="width: 100%" />
+                </el-form-item>
+                <el-form-item label="阶段名">
+                  <el-input v-model="editor.period_note" placeholder="可留空" maxlength="80" />
+                </el-form-item>
+              </div>
+              <p class="period-hint">
+                {{ PERIOD_HINT[editor.period_type] || '按日/周/月不选日期时，自动取到最近的整周期' }}
+              </p>
+              <el-form-item label="标签">
+                <el-select v-model="editor.tags" multiple filterable allow-create default-first-option
+                           placeholder="输入后回车创建，最多 8 个" style="width: 100%">
+                  <el-option v-for="t in allTags" :key="t" :label="t" :value="t" />
                 </el-select>
               </el-form-item>
-              <el-form-item label="日期范围">
-                <el-date-picker v-model="editor.range" type="daterange" value-format="YYYY-MM-DD"
-                                start-placeholder="起始日" end-placeholder="结束日" style="width: 100%" />
+              <el-form-item label="附件（可选）">
+                <AttachmentEditor v-model="editor.attachments" />
               </el-form-item>
-              <el-form-item label="阶段名">
-                <el-input v-model="editor.period_note" placeholder="可留空" maxlength="80" />
-              </el-form-item>
-            </div>
-            <p v-if="!isPaper" class="period-hint">
-              {{ PERIOD_HINT[editor.period_type] || '按日/周/月不选日期时，自动取到最近的整周期' }}
-            </p>
-            <el-form-item label="标签">
-              <el-select v-model="editor.tags" multiple filterable allow-create default-first-option
-                         placeholder="输入后回车创建，最多 8 个" style="width: 100%">
-                <el-option v-for="t in allTags" :key="t" :label="t" :value="t" />
-              </el-select>
-            </el-form-item>
-            <el-form-item label="附件（可选）">
-              <AttachmentEditor v-model="editor.attachments" />
-            </el-form-item>
-          </el-form>
+            </el-form>
 
-          <div class="section-list">
-            <div v-for="(label, key, i) in SECTION_LABELS" :key="key" class="sec-block">
-              <div class="sec-block-head">
-                <span class="sec-step">{{ String(i + 1).padStart(2, '0') }}</span>
-                <span class="sec-block-title">{{ label }}</span>
-                <span class="sec-block-hint">{{ SECTION_HINT[key] }}</span>
+            <div class="section-list">
+              <div v-for="(label, key, i) in SECTION_LABELS" :key="key" class="sec-block">
+                <div class="sec-block-head">
+                  <span class="sec-step">{{ String(i + 1).padStart(2, '0') }}</span>
+                  <span class="sec-block-title">{{ label }}</span>
+                  <span class="sec-block-hint">{{ SECTION_HINT[key] }}</span>
+                </div>
+                <MdField v-model="editor[key]" :min-rows="4" :max-rows="12" :maxlength="4000" />
               </div>
-              <MdField v-model="editor[key]" :min-rows="4" :max-rows="12" :maxlength="4000" />
             </div>
-          </div>
+          </template>
 
           <p class="tip">{{ isPaper ? '七段都允许留空，但至少写一段才能保存。' : '三段都允许留空，但至少写一段才能保存。' }}</p>
           <div v-if="!isPaper && pendingDraft" class="draft-ask">
@@ -444,6 +486,12 @@ function editFromViewer() {
   openEditor(i)
 }
 
+// 阅读窗口顶部目录：按段 id 定位到正文（viewer-body 为滚动容器）
+function scrollToSection(key) {
+  const el = document.getElementById(`vsec-${key}`)
+  if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' })
+}
+
 function goPost(pid) {
   router.push(`/community/${pid}`)
 }
@@ -562,6 +610,8 @@ const editor = reactive({
   gains: '', summary: '', reflection: '',
   abstract: '', keywords: '', intro: '', method: '', result: '', conclusion: '', references: '',
 })
+// 论文编辑器当前展开的段标签（七段折叠为 Tab，一次只编一段）
+const activeSec = ref('abstract')
 
 // 底部实时字数：当前形态所有段落合并计数（不计空白），让「写了多少」不用自己数
 const editorWords = computed(() =>
@@ -704,6 +754,7 @@ function openEditor(i, opts = {}) {
   const allKeys = new Set([...Object.keys(INSIGHT_SECTION_LABELS), ...Object.keys(PAPER_SECTION_LABELS)])
   for (const key of allKeys) editor[key] = i ? (i[key] || '') : ''
   editorBaseline = wordsSnapshot()
+  if (isPaper.value) activeSec.value = Object.keys(SECTION_LABELS.value)[0] || 'abstract'
   draftState.value = ''
   clearTimeout(draftTimer)
   editorVisible.value = true
@@ -874,6 +925,26 @@ async function runDraft() {
 }
 .sec-block-title { font-size: 13px; font-weight: 700; color: #7c3aed; flex-shrink: 0; }
 .sec-block-hint { font-size: 11px; color: var(--text-muted); line-height: 1.5; }
+/* ── 论文编辑：七段折叠为标签页，一次专注写一段，绿点标记已填段 ── */
+.sec-tabs { margin-top: 2px; }
+.sec-tabs :deep(.el-tabs__content) { padding: 12px 14px; }
+.sec-tabs :deep(.el-tabs__header) { margin-bottom: 0; }
+.sec-tab-hint { font-size: 12px; color: var(--text-muted); margin: 0 0 10px; line-height: 1.5; }
+.sec-tab-label { display: inline-flex; align-items: center; gap: 6px; }
+.sec-tab-num {
+  width: 18px; height: 18px; border-radius: 5px; flex-shrink: 0; font-size: 11px; font-weight: 700;
+  background: rgba(139, 92, 246, .12); color: #7c3aed;
+  display: inline-flex; align-items: center; justify-content: center;
+}
+.sec-tab-dot { width: 6px; height: 6px; border-radius: 50%; background: #10b981; flex-shrink: 0; }
+/* ── 论文阅读：顶部紧凑目录，点击定位各段 ── */
+.v-toc { display: flex; flex-wrap: wrap; gap: 6px; padding-bottom: 8px; border-bottom: 1px dashed var(--border-color); }
+.v-toc-chip {
+  border: 1px solid var(--border-color); background: var(--bg-card); color: #7c3aed;
+  border-radius: 999px; padding: 3px 10px; font-size: 12px; cursor: pointer;
+  transition: border-color .2s, background .2s;
+}
+.v-toc-chip:hover { border-color: #8b5cf6; background: rgba(139, 92, 246, .08); }
 .tip { font-size: 12px; color: var(--text-muted); margin: 0; }
 .editor-footer { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .foot-words { font-size: 12px; color: var(--text-muted); }

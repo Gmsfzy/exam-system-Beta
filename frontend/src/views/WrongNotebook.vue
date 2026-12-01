@@ -23,6 +23,7 @@
       <el-select v-model="filterSource" placeholder="全部来源" clearable style="width:140px">
         <el-option label="考试" value="exam" />
         <el-option label="竞赛" value="competition" />
+        <el-option label="PK对战" value="pk" />
         <el-option label="练习" value="practice" />
         <el-option label="作业" value="homework" />
       </el-select>
@@ -233,8 +234,8 @@ async function load() {
 
 function refresh() { page.value = 1; load() }
 
-function sourceLabel(t) { return { exam: '考试', competition: '竞赛', practice: '练习', homework: '作业' }[t] || t }
-function sourceTagType(t) { return { exam: '', competition: 'warning', practice: 'success', homework: 'info' }[t] || '' }
+function sourceLabel(t) { return { exam: '考试', competition: '竞赛', pk: 'PK对战', practice: '练习', homework: '作业' }[t] || t }
+function sourceTagType(t) { return { exam: '', competition: 'warning', pk: 'danger', practice: 'success', homework: 'info' }[t] || '' }
 // v4.6.1 枚举收敛：题型中文名单一来源 frontend/src/utils/enums.js
 import { typeLabel } from '../utils/enums'
 function optionLabel(i) { return String.fromCharCode(65 + i) }
@@ -282,13 +283,24 @@ async function removeRecord(rec) {
   } catch (e) { /* ignore */ }
 }
 
-function startPractice() {
-  const unmasteredList = records.value.filter(r => !r.is_mastered)
-  if (unmasteredList.length === 0) {
-    ElMessage.info('没有待攻克的错题，先去自由刷题吧')
-    return
-  }
-  router.push('/learning/practice')
+async function startPractice() {
+  // v7.50 名实相符：按错题题号直接建练习会话（旧版只跳通用刷题页，不带错题）。
+  // 跨页取全量未掌握错题，不局限于当前页 records
+  try {
+    const listRes = await request.get('/api/learning/wrong-records', {
+      params: { is_mastered: 'false', per_page: 50 },
+    })
+    const qids = (listRes.data.items || []).map(i => i.question_id)
+    if (!qids.length) {
+      ElMessage.info('没有待攻克的错题，先去自由刷题吧')
+      return
+    }
+    const res = await request.post('/api/learning/practice/start', {
+      question_ids: qids,
+      title: `错题重做 ${new Date().toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })}`,
+    })
+    router.push(`/learning/practice/${res.data.session_id}`)
+  } catch (e) { /* 错误已由拦截器处理 */ }
 }
 
 // v7.43 方案 A6：错题知识点直达知识库定位（资料/笔记/掌握度就地可见）

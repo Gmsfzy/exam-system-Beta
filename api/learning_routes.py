@@ -186,6 +186,11 @@ def sync_wrong_from_answers(user_id, source_type, source_id, answers_with_correc
             existing.mastered_at = None
             existing.last_wrong_at = utcnow()
             existing.wrong_answer = wrong[:2000] if wrong else None
+            # v7.50 来源随最近一次答错处更新：旧逻辑只留首次来源，标签与实际不符
+            existing.source_type = source_type
+            existing.source_id = source_id
+            if correct:
+                existing.correct_answer = correct[:2000]
         else:
             db.session.add(WrongAnswerRecord(
                 user_id=user_id, question_id=qid,
@@ -221,26 +226,45 @@ def api_practice_start():
     knowledge_point_id = data.get('knowledge_point_id')  # 节点练习：按知识点关联表筛题
     count = min(max(int(data.get('count', 10) or 10), 1), 50)
 
-    pool = Question.query
-    if major_id:
-        pool = pool.filter_by(major_id=major_id)
-    if course_id:
-        pool = pool.filter_by(course_id=course_id)
-    if chapter_id:
-        pool = pool.filter_by(chapter_id=chapter_id)
-    if knowledge_point_id:
-        pool = pool.join(
-            question_knowledge_point,
-            Question.id == question_knowledge_point.c.question_id,
-        ).filter(question_knowledge_point.c.knowledge_point_id == knowledge_point_id)
+    # v7.50 重做错题：question_ids 指定题号建会话（错题本「重做错题练习」入口），
+    # 去重保序上限 50，不存在的题静默跳过（与存量筛选式建会话同一容错风格）
+    question_ids = data.get('question_ids')
+    if question_ids:
+        seen = []
+        for i in list(question_ids)[:50]:
+            try:
+                i = int(i)
+            except (TypeError, ValueError):
+                continue
+            if i not in seen:
+                seen.append(i)
+        picked = [q for q in (db.session.get(Question, i) for i in seen) if q]
+        if not picked:
+            return jsonify({'message': '题目不存在或已删除'}), 404
+        picked_count = len(picked)
+        major_id = major_id or next((q.major_id for q in picked if q.major_id), None)
+        course_id = course_id or next((q.course_id for q in picked if q.course_id), None)
+    else:
+        pool = Question.query
+        if major_id:
+            pool = pool.filter_by(major_id=major_id)
+        if course_id:
+            pool = pool.filter_by(course_id=course_id)
+        if chapter_id:
+            pool = pool.filter_by(chapter_id=chapter_id)
+        if knowledge_point_id:
+            pool = pool.join(
+                question_knowledge_point,
+                Question.id == question_knowledge_point.c.question_id,
+            ).filter(question_knowledge_point.c.knowledge_point_id == knowledge_point_id)
 
-    available = pool.all()
-    if not available:
-        return jsonify({'message': '未找到符合条件的题目，请选择不同的筛选条件'}), 404
+        available = pool.all()
+        if not available:
+            return jsonify({'message': '未找到符合条件的题目，请选择不同的筛选条件'}), 404
 
-    picked_count = min(count, len(available))
-    import random
-    picked = random.sample(available, picked_count)
+        picked_count = min(count, len(available))
+        import random
+        picked = random.sample(available, picked_count)
 
     session = PracticeSession(
         user_id=user.id, title=title or f'练习 {fmt_local(utcnow(), "%m-%d %H:%M")}',
@@ -275,11 +299,14 @@ def api_practice_detail(session_id):
     if not sess or sess.user_id != user.id:
         return jsonify({'message': '练习会话不存在'}), 404
 
-    answers = db.session.query(PracticeAnswer).filter_by(session_id=sess.id).all()
+    # v7.50 按 id 稳定排序（建会话时逐题插入，id 序即题序），避免重进后题目/答案顺序漂移
+    answers = db.session.query(PracticeAnswer).filter_by(session_id=sess.id).order_by(PracticeAnswer.id).all()
     return jsonify({
         'id': sess.id, 'title': sess.title, 'status': sess.status,
         'questions_count': sess.questions_count,
         'correct_count': sess.correct_count,
+        # v7.50 detail 与 history 口径对齐：前端已完成视图正确率依赖此字段
+        'score_ratio': round((sess.correct_count or 0) / sess.questions_count, 4) if sess.questions_count else 0,
         'total_time_sec': sess.total_time_sec,
         'start_time': iso_local(sess.start_time),
         'end_time': iso_local(sess.end_time) if sess.end_time else None,
@@ -367,6 +394,12 @@ def api_practice_answer(session_id):
     if is_correct is False:
         sync_wrong_from_answers(user.id, 'practice', sess.id,
                                  [(question_id, student_answer, question.answer)])
+    # v7.50 重做对题 → 错题本回写已掌握（口径同间隔复习答对，旧版只有复习能置 mastered）
+    if is_correct is True:
+        wr = WrongAnswerRecord.query.filter_by(user_id=user.id, question_id=question_id).first()
+        if wr and not wr.is_mastered:
+            wr.is_mastered = True
+            wr.mastered_at = utcnow()
     db.session.commit()
 
     resp = {
@@ -1428,10 +1461,84 @@ def sync_wrong_from_exam(user_id, exam_id, session_id=None):
         return 0
     qids = {a.question_id for a in Answer.query.filter_by(session_id=session.id).all()}
     answer_map = {q.id: q.answer for q in Question.query.filter(Question.id.in_(qids)).all()} if qids else {}
+    # v7.50 待人工复核的主观题（needs_manual_grade）暂定值不可信，不收；由复核后 resync 补录
     wrong = [(a.question_id, a.student_answer, answer_map.get(a.question_id))
              for a in Answer.query.filter_by(session_id=session.id).all()
-             if a.is_correct is False and a.question_id in answer_map]
+             if a.is_correct is False and not a.needs_manual_grade and a.question_id in answer_map]
     return sync_wrong_from_answers(user_id, 'exam', exam_id, wrong)
+
+
+def resync_wrong_after_regrade(user_id, exam_id, session_id):
+    """v7.50 人工复核改判后重同步错题本（result_routes 复核端点调用，非关键路径）：
+    - 交卷时被暂缓的待复核主观题按复核终判补录（得分率 <0.6 记错，与作业收录口径一致）；
+    - 终判正确的题：误收录且源自本考试的记录移除，其他来源记录置已掌握（考试做对语义同复习答对）；
+    - 幂等：重复调用不重复计 wrong_count（已按 source=(exam, exam_id) 收录的跳过）。
+    """
+    from database.models import ExamQuestion, QuestionTypeEnum
+    answers = Answer.query.filter_by(session_id=session_id).all()
+    if not answers:
+        return 0
+    qmap = {q.id: q for q in Question.query.filter(
+        Question.id.in_({a.question_id for a in answers})).all()}
+    full_map = {eq.question_id: (eq.score or 0)
+                for eq in ExamQuestion.query.filter_by(exam_id=exam_id).all()}
+    count = 0
+    for a in answers:
+        q = qmap.get(a.question_id)
+        if not q:
+            continue
+        # 只处理复核范围：主观题/OJ 外人工分过的题，客观题交卷时已按终值收录不动
+        if not a.needs_manual_grade and a.manual_score is None and not QuestionTypeEnum.is_subjective(q.type):
+            continue
+        if a.needs_manual_grade:
+            continue  # 仍在待批，终值未定
+        if a.is_correct is True:
+            final_ok = True
+        elif a.is_correct is False and a.manual_score is None:
+            final_ok = False
+        else:
+            full = full_map.get(a.question_id) or 0
+            final_ok = (a.effective_score / full) >= 0.6 if full else False
+        rec = WrongAnswerRecord.query.filter_by(user_id=user_id, question_id=a.question_id).first()
+        if final_ok:
+            if rec and not rec.is_mastered:
+                if rec.source_type == 'exam' and rec.source_id == exam_id:
+                    db.session.delete(rec)  # 本场误收录（如 AI 失败暂定 0），复核改对 → 移除
+                else:
+                    rec.is_mastered = True
+                    rec.mastered_at = utcnow()
+            continue
+        # 终判错：补录/激活
+        if not rec:
+            db.session.add(WrongAnswerRecord(
+                user_id=user_id, question_id=a.question_id,
+                source_type='exam', source_id=exam_id,
+                wrong_answer=(a.student_answer or '')[:2000] or None,
+                correct_answer=(q.answer or '')[:2000] or None,
+            ))
+            eng.ensure_review_item(user_id, a.question_id, source_type='wrong',
+                                   due_at=utcnow() + timedelta(days=1))
+            count += 1
+        elif rec.is_mastered:
+            rec.is_mastered = False
+            rec.mastered_at = None
+            rec.wrong_count = (rec.wrong_count or 1) + 1
+            rec.last_wrong_at = utcnow()
+            rec.source_type = 'exam'
+            rec.source_id = exam_id
+            eng.ensure_review_item(user_id, a.question_id, source_type='wrong',
+                                   due_at=utcnow() + timedelta(days=1))
+            count += 1
+        elif rec.source_type == 'exam' and rec.source_id == exam_id:
+            continue  # 本场已收录过，幂等跳过
+        else:
+            # 其他来源未掌握：本场又错，刷新来源与时间，不加 wrong_count 防重复 resync 膨胀
+            rec.source_type = 'exam'
+            rec.source_id = exam_id
+            rec.last_wrong_at = utcnow()
+            count += 1
+    db.session.commit()
+    return count
 
 
 # ── 工具函数 ──────────────────────────────────────────────────────
@@ -4066,6 +4173,23 @@ def _apply_node_status(user, enr, node, status, time_spent=0):
 
 # ── 知识图谱查询 ───────────────────────────────────────────────────
 
+def _my_kp_ids(user_id):
+    """「我的知识点」唯一口径：掌握度记录 ∪ 我写过的笔记 ∪ 我沉淀过资料的知识点。
+
+    v7.51 抽成单一来源：此前这个集合只在 my-knowledge 里内联算了一份，图谱接口
+    的 mine=1 只叠加字段不过滤，于是同一页出现「共 5 个知识点」与「25 个知识点」
+    两个数（真库实测：knowledge_mastery/user_kp_note 均 0 行，5 个来自资料，
+    25 个是整个专业的存量节点）—— 用户看到的是同一个页面的两个互相打脸的口径。
+    """
+    ids = {m.knowledge_point_id for m in KnowledgeMastery.query.filter_by(user_id=user_id).all()}
+    ids |= {n.knowledge_point_id for n in UserKpNote.query.filter_by(user_id=user_id).all()}
+    ids |= {r[0] for r in db.session.query(StudyMaterial.knowledge_point_id).filter(
+        StudyMaterial.user_id == user_id,
+        StudyMaterial.status == 'active',
+        StudyMaterial.knowledge_point_id.isnot(None)).distinct().all()}
+    return ids
+
+
 @api_learning_bp.route('/learning/knowledge-graph', methods=['GET'])
 def api_knowledge_graph():
     user = verify_token()
@@ -4093,24 +4217,35 @@ def api_knowledge_graph():
     else:
         return jsonify({'message': '请提供 major_id 或 path_id'}), 400
 
+    # mine=1：为节点叠加当前用户掌握度/笔记/着色信息（个人掌握地图）
+    # only_mine=1：把范围收敛到「我的知识点」，与本页顶部计数同口径；不带则维持
+    # 全专业拓扑（教师端/图谱视图仍要看完整关系网，不能被个人口径截断）
+    mine = request.args.get('mine') in ('1', 'true', 'True')
+    mine_ids = _my_kp_ids(user.id) if mine else set()
+    scope_total = len(kp_ids)
+    if mine and request.args.get('only_mine') in ('1', 'true', 'True'):
+        kp_ids = kp_ids & mine_ids
+
+    def _payload(node_list, edge_list):
+        return jsonify({
+            'nodes': node_list, 'edges': edge_list,
+            'total': scope_total,          # 所选范围（专业/路径）的知识点总数
+            'mine_total': len(mine_ids),   # 我名下有资产的知识点总数
+        })
+
     if not kp_ids:
-        return jsonify({'nodes': [], 'edges': []})
+        return _payload([], [])
 
     kps = KnowledgePoint.query.filter(KnowledgePoint.id.in_(kp_ids)).all()
     edges = KnowledgeEdge.query.filter(
         KnowledgeEdge.source_id.in_(kp_ids),
         KnowledgeEdge.target_id.in_(kp_ids)).all()
 
-    # mine=1：为节点叠加当前用户掌握度/笔记/进度着色信息（个人掌握地图）
-    mine = request.args.get('mine') in ('1', 'true', 'True')
-    mmap = nmap = pmap = None
+    now = utcnow() if mine else None
+    mmap = nmap = None
     if mine:
-        now = utcnow()
         mmap = {m.knowledge_point_id: m for m in KnowledgeMastery.query.filter_by(user_id=user.id).all()}
         nmap = {n.knowledge_point_id for n in UserKpNote.query.filter_by(user_id=user.id).all()}
-        if path_id:
-            pmap = {p.node_id: p.status for p in UserNodeProgress.query.filter_by(
-                user_id=user.id, path_id=path_id).all()}
 
     def _node_extra(kp):
         if not mine:
@@ -4125,19 +4260,19 @@ def api_knowledge_graph():
                              'learning' if shown > 0 else 'untouched'),
             'decay_risk': raw >= eng.DECAY_RISK_RAW and shown < eng.DECAY_RISK_SHOWN,
             'has_note': kp.id in nmap,
+            'is_mine': kp.id in mine_ids,
         }
 
-    return jsonify({
-        'nodes': [dict({
+    return _payload([
+        dict({
             'id': kp.id, 'name': kp.name, 'description': kp.description,
             'difficulty': kp.difficulty, 'chapter_id': kp.chapter_id,
             'chapter_name': kp.chapter.name if kp.chapter else None,
-        }, **_node_extra(kp)) for kp in kps],
-        'edges': [{
-            'id': e.id, 'source': e.source_id, 'target': e.target_id,
-            'relation_type': e.relation_type, 'weight': e.weight,
-        } for e in edges],
-    })
+        }, **_node_extra(kp)) for kp in kps
+    ], [{
+        'id': e.id, 'source': e.source_id, 'target': e.target_id,
+        'relation_type': e.relation_type, 'weight': e.weight,
+    } for e in edges])
 
 
 # ── 学习资源 CRUD（登录可读写，全民共建） ──────────────────────────
@@ -4871,14 +5006,9 @@ def api_my_knowledge():
     notes = UserKpNote.query.filter_by(user_id=user.id).all()
     nmap = {n.knowledge_point_id: n for n in notes}
 
-    # 预加载涉及的知识点及其章节/课程/专业链。
-    # 入口不只掌握度：写过笔记、沉淀过资料的知识点同样是“我的知识资产”——
-    # 只用 AI 生成过教案、还没刷过题的账号，以前整页是空的，资料在库里却看不见。
-    own_kp_rows = db.session.query(StudyMaterial.knowledge_point_id).filter(
-        StudyMaterial.user_id == user.id,
-        StudyMaterial.status == 'active',
-        StudyMaterial.knowledge_point_id.isnot(None)).distinct().all()
-    kp_ids = sorted(set(mmap) | set(nmap) | {r[0] for r in own_kp_rows})
+    # 预加载涉及的知识点及其章节/课程/专业链。收录口径见 _my_kp_ids()（资产驱动：
+    # 只用 AI 生成过教案、还没刷过题的账号也要看得见自己的资产，v7.14 定案）。
+    kp_ids = sorted(_my_kp_ids(user.id))
     if not kp_ids:
         return jsonify({'majors': [], 'total': 0})
     kps = KnowledgePoint.query.filter(KnowledgePoint.id.in_(kp_ids)).all()

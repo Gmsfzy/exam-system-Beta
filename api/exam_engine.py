@@ -35,6 +35,20 @@ def _as_list(value):
     return None
 
 
+# v7.50 判断题同义归一表：覆盖各端提交格式（A/B、true/false）与存量答案写法（正确/错误/对/错/是/否）
+_TF_TRUE_SET = {'a', 'true', 't', '1', '对', '正确', '是', '√', 'y', 'yes'}
+_TF_FALSE_SET = {'b', 'false', 'f', '0', '错', '错误', '否', '×', 'n', 'no'}
+
+
+def _tf_norm(v):
+    v = (v or '').strip().lower()
+    if v in _TF_TRUE_SET:
+        return 'TRUE'
+    if v in _TF_FALSE_SET:
+        return 'FALSE'
+    return v.upper()
+
+
 def check_objective(q_type, student_ans, correct_ans, rule='all_or_nothing'):
     """客观题比对。返回 (is_exact_correct, ratio 0..1)。
     多选题 rule=partial 时：所选为标准答案非空子集 → 按比例给分（漏选得分），含错选 → 0。
@@ -54,7 +68,13 @@ def check_objective(q_type, student_ans, correct_ans, rule='all_or_nothing'):
     if q_type == 'fill_blank':
         ok = s.lower() == c.lower()
         return ok, 1.0 if ok else 0.0
-    # single_choice / true_false / 其余客观题
+    if q_type == 'true_false':
+        # v7.50 判断题归一：各端提交格式不统一（练习/Quiz 发 A/B、ExamTake 发 true/false），
+        # 而存量题答案存的是 正确/错误，字面量比对永远判错；语义上 A/true/正确 同义
+        s_n, c_n = _tf_norm(s), _tf_norm(c)
+        ok = s_n == c_n and s_n in ('TRUE', 'FALSE')
+        return ok, 1.0 if ok else 0.0
+    # single_choice / 其余客观题
     ok = s.upper() == c.upper()
     return ok, 1.0 if ok else 0.0
 

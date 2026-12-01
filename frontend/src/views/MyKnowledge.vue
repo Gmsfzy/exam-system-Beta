@@ -10,12 +10,18 @@
         <el-radio-group v-model="mode" size="default">
           <el-radio-button value="list">列表</el-radio-button>
           <el-radio-button value="map">掌握地图</el-radio-button>
+          <el-radio-button value="graph">知识图谱</el-radio-button>
         </el-radio-group>
       </div>
     </div>
 
+    <!-- v7.49 知识图谱结合进本页：第三视图直接内嵌完整图谱，按专业/路径取数，独立于「我的知识点」总数 -->
+    <div v-if="mode === 'graph'" class="graph-embed">
+      <KnowledgeGraphView embedded />
+    </div>
+
     <!-- v7.43 方案 A8：空态即引导——说清点亮来源（刷题/生成教案/写笔记）并给直达入口 -->
-    <el-empty v-if="!loading && !total"
+    <el-empty v-else-if="!loading && !total"
               description="还没有积累：刷几道题、用 AI 生成 1 份教案或写一篇总结笔记，即可点亮第一个知识点" :image-size="80">
       <el-button type="primary" @click="$router.push('/learning/materials')">去资料库生成</el-button>
       <el-button @click="$router.push('/learning/paths')">去学习路径</el-button>
@@ -99,9 +105,22 @@
       <div v-else class="map-layout">
         <div class="map-toolbar panel">
           <span class="map-label">专业范围</span>
-          <el-select v-model="mapMajorId" size="small" style="width: 220px" @change="loadGraph">
+          <el-select v-model="mapMajorId" size="small" style="width: 190px" @change="loadGraph">
             <el-option v-for="m in majors" :key="m.major_id" :label="m.major_name" :value="m.major_id" />
           </el-select>
+          <!-- v7.51：默认只看自己的 5 个，而不是整个专业的 25 个——旧版 mine=1 只叠字段
+               不过滤，顶标说「共 5 个」、地图画 25 个，两个数在同一屏互相打脸 -->
+          <el-radio-group v-model="mapScope" size="small" @change="loadGraph">
+            <el-radio-button value="mine">只看我的</el-radio-button>
+            <el-radio-button value="all">全专业</el-radio-button>
+          </el-radio-group>
+          <!-- v7.51：密集图给一个换排版的口子。力导向适合看聚簇，层次适合看前置链；
+               同一批节点换布局后重叠表现差异很大，不内置切换就只能手动拖 -->
+          <el-radio-group v-model="mapLayout" size="small">
+            <el-radio-button value="cose">力导向</el-radio-button>
+            <el-radio-button value="breadthfirst">层次</el-radio-button>
+          </el-radio-group>
+          <span class="map-stat">{{ mapStatText }}</span>
           <div class="legend">
             <span class="legend-item"><i style="background:#ef4444"></i>生疏</span>
             <span class="legend-item"><i style="background:#f59e0b"></i>学习中</span>
@@ -110,9 +129,26 @@
             <span class="legend-item"><i class="ring"></i>⚠ 需温习</span>
           </div>
         </div>
+
+        <!-- v7.51：全图只剩灰色时，先说清“为什么灰”与“怎么点亮”，而不是让用户自己猜功能坏了。
+             注：el-alert 的默认插槽会顶替 description，所以正文与按钮一起放在插槽里 -->
+        <el-alert v-if="mapAllUntouched" class="map-hint" type="info" :closable="false" show-icon
+                  title="节点全是灰色：这些知识点还没有你的作答记录">
+          <p class="map-hint-desc">掌握度只来自刷题 / 作业 / 错题重做的判分结果，生成教案与写笔记不会改变颜色。
+            做过题之后，节点会按生疏（红）→ 学习中（橙）→ 已掌握（绿）着色，悬停节点可看到具体百分比。</p>
+          <div class="map-hint-actions">
+            <el-button size="small" type="primary" @click="$router.push('/learning/practice')">去刷题</el-button>
+            <el-button size="small" @click="$router.push('/learning/wrong')">重做错题</el-button>
+            <el-button v-if="mapScope === 'mine' && graph.total" size="small" text type="primary"
+                       @click="switchToAllScope">本专业的完整关系在这里 →</el-button>
+          </div>
+        </el-alert>
+
         <div class="panel graph-panel" v-loading="graphLoading">
-          <KnowledgeGraph :nodes="graph.nodes" :edges="graph.edges" :mastery="true" height="600px"
-                          @node-tap="onGraphTap" />
+          <KnowledgeGraph :nodes="graph.nodes" :edges="graph.edges" :mastery="true"
+                          :ownership="mapScope === 'all'" :empty-hint="mapEmptyHint"
+                          :layout="mapLayout" height="600px" @node-tap="onGraphTap" />
+          <div class="map-foot">{{ mapFootText }}</div>
         </div>
       </div>
     </template>
@@ -153,6 +189,7 @@ import { useRoute } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import request from '../utils/request'
 import KnowledgeGraph from '../components/KnowledgeGraph.vue'
+import KnowledgeGraphView from './KnowledgeGraphView.vue'
 import MdView from '../components/MdView.vue'
 
 // v7.45：资料形态名改取接口下发的 kind_name（后端 material_kind_name 单一来源），原本地短名表已删
@@ -177,6 +214,7 @@ async function load() {
 }
 onMounted(async () => {
   await load()
+  if (route.query.mode === 'graph') mode.value = 'graph'
   focusFromQuery()
 })
 
@@ -289,21 +327,56 @@ async function polishNote() {
 
 // ── 掌握地图 ───────────────────────────────────────────────────
 const mapMajorId = ref(null)
-const graph = ref({ nodes: [], edges: [] })
+const mapScope = ref('mine')       // mine=只画我的知识点（与顶部计数同口径）/ all=整个专业拓扑
+const mapLayout = ref('cose')      // 密集图排版切换（v7.51）
+const graph = ref({ nodes: [], edges: [], total: 0, mine_total: 0 })
 const graphLoading = ref(false)
+const graphLoaded = ref(false)
 
 async function loadGraph() {
   if (!mapMajorId.value) return
   graphLoading.value = true
   try {
     const res = await request.get('/api/learning/knowledge-graph',
-      { params: { major_id: mapMajorId.value, mine: 1 } })
-    graph.value = res.data
+      { params: { major_id: mapMajorId.value, mine: 1, only_mine: mapScope.value === 'mine' ? 1 : 0 } })
+    graph.value = { nodes: [], edges: [], total: 0, mine_total: 0, ...res.data }
+    graphLoaded.value = true
   } catch (e) { /* ignore */ }
   graphLoading.value = false
 }
 
-watch(mode, (m) => { if (m === 'map' && !graph.value.nodes.length) loadGraph() })
+function switchToAllScope() { mapScope.value = 'all'; loadGraph() }
+
+// 当前图里有作答记录的节点数（决定要不要弹“为什么全是灰色”）
+const touchedCount = computed(() => graph.value.nodes.filter(n => (n.mastery ?? 0) > 0).length)
+const mapAllUntouched = computed(() => graphLoaded.value && !graphLoading.value
+  && graph.value.nodes.length > 0 && touchedCount.value === 0)
+
+const mapStatText = computed(() => {
+  const g = graph.value
+  if (!g.nodes.length) return mapScope.value === 'mine' ? '我的知识点在本专业里还没有节点' : '该专业暂无知识点'
+  const head = mapScope.value === 'mine'
+    ? `我的 ${g.nodes.length} 个 · 本专业共 ${g.total} 个`
+    : `本专业 ${g.nodes.length} 个（其中我的 ${g.nodes.filter(n => n.is_mine).length} 个）`
+  return `${head} · 关系 ${g.edges.length} 条 · 有着色 ${touchedCount.value} 个`
+})
+
+const mapEmptyHint = computed(() => mapScope.value === 'mine'
+  ? '你在该专业下还没有知识资产：刷题、写笔记或用 AI 生成教案后会出现在这里；也可切到「全专业」看完整关系网'
+  : '该专业还没有沉淀过知识点，换一个专业或用上方「列表」里的知识点写篇笔记')
+
+// 底部说明必须与画面一致：密集态（>12 节点）标签不拼百分比、全专业态只给
+// 「我的」节点写名字，这些靠 hover 气泡补回，所以写“鼠标悬停”而不是“标签第二行”
+const mapFootText = computed(() => {
+  const dense = graph.value.nodes.length > 12
+  const labelHint = dense
+    ? (mapScope.value === 'all' ? '密集态只给「我的」节点标名，其余看悬停气泡' : '密集态标签已截短，完整名称/百分比看悬停气泡')
+    : '标签第二行为掌握度百分比'
+  return `圆圈大小＝关联关系数 · 节点填色＝掌握度 · ${labelHint} · 点击节点＝写/编辑总结笔记`
+    + (mapScope.value === 'all' ? ' · 青色描边＝我的知识点，淡灰＝仅属于专业目录' : '')
+})
+
+watch(mode, (m) => { if (m === 'map' && !graphLoaded.value) loadGraph() })
 
 function onGraphTap(node) {
   if (node && node.id && node.name) {
@@ -396,8 +469,12 @@ async function openMaterial(m) {
 .mat-head-meta { font-size: 12px; color: var(--text-muted); }
 
 .map-layout { display: flex; flex-direction: column; gap: 14px; }
-.map-toolbar { display: flex; align-items: center; gap: 12px; padding: 12px 16px; }
+.map-toolbar { display: flex; align-items: center; gap: 12px; padding: 12px 16px; flex-wrap: wrap; }
 .map-label { font-size: 13px; color: var(--text-muted); }
+.map-stat { font-size: 12px; color: var(--text-muted); white-space: nowrap; }
+.map-hint-desc { margin: 0 0 8px; font-size: 13px; line-height: 1.6; }
+.map-hint-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.map-foot { font-size: 12px; color: var(--text-muted); padding: 6px 8px 2px; line-height: 1.6; }
 .legend { display: flex; gap: 12px; margin-left: auto; flex-wrap: wrap; }
 .legend-item { display: flex; align-items: center; gap: 5px; font-size: 12px; color: var(--text-muted); }
 .legend-item i { width: 12px; height: 12px; border-radius: 50%; display: inline-block; }

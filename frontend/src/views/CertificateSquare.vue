@@ -1,6 +1,8 @@
 <template>
-  <div class="cert-square">
-    <div class="page-header">
+  <div class="cert-square" :class="{ 'sq-embedded': embedded }">
+    <!-- v7.52 入口合并：本页作为「证书中心」的一个分区内嵌时，页头（标题 + 跳回我的证书）
+         由宿主给，不能在这里再摆一份，否则同屏两个标题两套切换按钮 -->
+    <div v-if="!embedded" class="page-header">
       <div>
         <h1 class="page-title">证书广场</h1>
         <p class="page-subtitle">同学们公开出来的荣誉证书：系统结业、跨模块赛季、社会第三方都在这一面墙上</p>
@@ -102,6 +104,9 @@ import { Search, Medal, InfoFilled } from '@element-plus/icons-vue'
 import request from '../utils/request'
 import { errTip } from '../utils/errs'
 
+// embedded：被 CertificateView 当分区内嵌（v7.52）；直接走路由时仍为独立页
+const props = defineProps({ embedded: { type: Boolean, default: false } })
+
 const router = useRouter()
 
 const loading = ref(false)
@@ -181,6 +186,7 @@ function openProfile(uid) {
 
 <style scoped>
 .cert-square { padding: 20px; max-width: 1180px; }
+.cert-square.sq-embedded { padding: 0; max-width: none; }
 .page-header { display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 16px; }
 .page-title { font-size: 26px; font-weight: 700; margin: 0 0 6px; color: var(--text-primary); }
 .page-subtitle { font-size: 13px; color: var(--text-muted); margin: 0; }
@@ -215,7 +221,7 @@ function openProfile(uid) {
 .sq-ribbon.vs-rejected { background: #dc2626; }
 .sq-icon { font-size: 30px; line-height: 1; }
 .sq-title { font-size: 14px; font-weight: 700; color: var(--text-primary);
-  overflow: hidden; text-overflow: ellipsis; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+  overflow: hidden; text-overflow: ellipsis; display: -webkit-box; -webkit-line-clamp: 2; line-clamp: 2; -webkit-box-orient: vertical; }
 .sq-sub { font-size: 12px; color: var(--text-muted); }
 .sq-owner { font-size: 12px; color: #7c3aed; }
 .sq-owner a { cursor: pointer; }

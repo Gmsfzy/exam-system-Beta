@@ -14,7 +14,7 @@
           <el-option label="已发布" value="published" />
           <el-option label="已归档" value="archived" />
         </el-select>
-        <el-button text @click="$router.push('/learning/repository')">从规划仓选模板</el-button>
+        <el-button text @click="$router.push('/learning/repository')">浏览学习规划仓</el-button>
         <el-button type="primary" plain @click="$router.push('/learning/dashboard?mode=free')">
           <el-icon style="margin-right: 4px"><MagicStick /></el-icon>AI 主题规划
         </el-button>

@@ -82,7 +82,7 @@
       </div>
       <div class="uh-cert-hint">
         证书只展示荣誉信息，完整票面请本人到
-        <el-link type="primary" :underline="false" @click="$router.push('/learning/certificates')">我的证书</el-link>
+        <el-link type="primary" :underline="false" @click="$router.push('/learning/certificates')">证书中心</el-link>
         查看或打印
       </div>
     </template>
@@ -207,9 +207,9 @@ watch(() => route.params.uid, load)
 .uh-card-item { background: var(--el-bg-color, #fff); border: 1px solid var(--el-border-color-lighter, #ebeef5); border-radius: 10px; padding: 14px; display: flex; flex-direction: column; gap: 6px; }
 .uh-m-title { font-weight: 600; cursor: pointer; display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
 .uh-m-title:hover { color: var(--el-color-primary, #409eff); }
-.uh-m-excerpt { color: #606266; font-size: 13px; cursor: pointer; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.uh-m-excerpt { color: #606266; font-size: 13px; cursor: pointer; display: -webkit-box; -webkit-line-clamp: 2; line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .uh-m-meta { color: #909399; font-size: 12px; display: flex; gap: 10px; align-items: center; }
-.uh-i-text { color: #606266; font-size: 13px; cursor: pointer; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.uh-i-text { color: #606266; font-size: 13px; cursor: pointer; display: -webkit-box; -webkit-line-clamp: 2; line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .uh-link { color: var(--el-color-primary, #409eff); cursor: pointer; }
 .uh-cert-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 12px; }
 .uh-cert { position: relative; border-radius: 10px; padding: 14px; border: 1px solid #e5e7eb; background: linear-gradient(160deg, #fafafa, #f3f4f6); overflow: hidden; }

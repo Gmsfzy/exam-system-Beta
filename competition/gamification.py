@@ -3,8 +3,9 @@
 规则：
 - 段位由积分实时推导（不入库，避免漂移）
 - PK 积分在对战结算时即时入账（与结算同事务）
-- 限时赛积分在竞赛结束后按最终名次统一结算（兜底扫描，CAS 幂等）
+- 限时赛积分在竞赛结束后按最终名次统一结算（兜底扫描，ledger 幂等键防重发）
 """
+from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
 from database import db
 from utils.timeutil import utcnow, season_of, local_today
@@ -476,16 +477,17 @@ def _rank_points(rank):
 
 
 def award_timed_competition(comp):
-    """竞赛结束后按最终名次统一结算积分（幂等：points_settled CAS）
-    返回 {user_id: {...}}；无参与者/已结算返回 None
+    """竞赛结束后按最终名次统一结算积分
+
+    幂等：逐人 ledger 幂等键 `comp-settle:{comp.id}:{uid}`（一场一人只入账一次）。
+    v7.50 重写：原实现靠裸 SQL 抢 `competition.points_settled` 列的 CAS，但该列
+    早已不在 Competition 模型里（PG 主库 competition 实测 33 列无此列），每条语句直接
+    报「字段 points_settled 不存在」，再被 settle_pending_competitions 的 except 吞掉
+    ——限时赛积分结算整条链路在两个库上都是静默死的。改用账本幂等键，比旧的整场
+    一个布尔位更细：中途异常重试时已入账的人不会重复拿分，未入账的人仍能补上。
+    返回 {user_id: {...}}；无参与者/全员已结算返回 None
     """
-    rowcount = db.session.execute(
-        db.text('UPDATE competition SET points_settled = 1 '
-                'WHERE id = :cid AND points_settled = 0'),
-        {'cid': comp.id}).rowcount
-    db.session.commit()
-    if rowcount != 1:
-        return None
+    from ledger.models import LedgerTxn
 
     season = season_of(comp.end_time) if comp.end_time else current_season()
     board = get_leaderboard(comp.id, limit=10000)
@@ -494,6 +496,9 @@ def award_timed_competition(comp):
     results = {}
     for entry in board:
         uid = entry['user_id']
+        key = f'comp-settle:{comp.id}:{uid}'
+        if LedgerTxn.query.filter_by(idempotency_key=key).first():
+            continue  # 该场该人已结算：不重复发分，也不重复计 timed_finished/刷段位
         p = ensure_profile(uid, season)
         old_tier = tier_of(p.points)
         gained = 5  # 参与分
@@ -507,10 +512,13 @@ def award_timed_competition(comp):
             p.timed_finished += 1
         p.points += gained
         ledger.post(uid, 'points', gained, 'settle', scope=season, ref_type='competition',
-                    ref_id=comp.id, memo='限时赛名次结算')
+                    ref_id=comp.id, memo='限时赛名次结算', idempotency_key=key)
         p.last_played_at = utcnow()
         results[uid] = {'gained': gained, 'before_tier': old_tier,
                         'season': season, 'profile': p}
+
+    if not results:
+        return None  # 全员已结算，不必再走后续勋章/历史/推送
 
     for uid, info in results.items():
         triggers = {'timed_finish_10', 'perfect_score'}
@@ -551,14 +559,29 @@ def settle_pending_competitions():
     """扫描已过期但未结算积分的竞赛统一结算
     在段位/战队/画像等读接口入口调用；幂等
     """
+    from ledger.models import LedgerTxn
+
     now = utcnow()
     pendings = Competition.query.filter(
         Competition.end_time.isnot(None),
         Competition.end_time < now,
         Competition.status != CompetitionStatusEnum.DRAFT,
     ).all()
+    if not pendings:
+        return
+    # v7.50 全员已入账的场次在 SQL 侧一次性跳过：否则过期场次会随年岁累积，
+    # 每个读接口入口都要把历史竞赛重跑一遍结算
+    settled_cnt = dict(db.session.query(LedgerTxn.ref_id, func.count(LedgerTxn.id))
+                       .filter(LedgerTxn.ref_type == 'competition',
+                               LedgerTxn.kind == 'settle')
+                       .group_by(LedgerTxn.ref_id).all())
+    joined_cnt = dict(db.session.query(CompetitionParticipant.competition_id,
+                                       func.count(CompetitionParticipant.id))
+                      .group_by(CompetitionParticipant.competition_id).all())
     for comp in pendings:
         comp.sync_status()  # 归档答题中参与者（幂等）
+        if joined_cnt.get(comp.id) and settled_cnt.get(comp.id, 0) >= joined_cnt[comp.id]:
+            continue
         try:
             award_timed_competition(comp)
         except Exception:

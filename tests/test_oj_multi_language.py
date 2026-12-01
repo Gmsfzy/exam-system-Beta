@@ -7,6 +7,8 @@
 2. 实跑档（需本机工具链）：AC/WA/RE/TLE/CE 全链评测；缺 javac/node/gcc/g++ 时自动 skip，
    避免 CI（仅 Python）假红。定位与 test_oj_runner.py 一致。
 """
+import inspect
+import os
 import shutil
 
 import pytest
@@ -227,3 +229,45 @@ class TestCppGrade:
     def test_se_static(self):
         r = oj_services.grade(CPP_DANGER, 'cpp', [{'input': '', 'expected': '1'}])
         assert r['supported'] and r['verdict'] == 'SE'
+
+
+# ── 崩溃弹窗抑制（v7.50，仅 Windows 有此问题）─────────────────────────
+requires_win = pytest.mark.skipif(os.name != 'nt', reason='非 Windows 无 WerFault 弹窗问题')
+
+
+@requires_win
+class TestCrashDialogSuppression:
+    """子进程崩溃必须立刻交回异常退出码，不能被 Windows 错误报告弹窗吊住。
+
+    旧行为：C/C++ 除零崩溃 → WerFault.exe 弹窗 → 管道不关、退出码拿不到 →
+    communicate 等到超时 → 判分把 RE 误报成 TLE（且白烧 5s）。
+    """
+
+    def test_helper_is_safe_and_idempotent(self):
+        from oj.adapters.base import _exec
+        from oj.runner import _quiet_child_errors
+        _quiet_child_errors()
+        _quiet_child_errors()   # 幂等：重复调用不该报错
+        assert '_quiet_child_errors()' in inspect.getsource(_exec)   # 确实挂在 spawn 前
+
+    @requires_gcc
+    def test_c_crash_reports_re_not_tle(self):
+        r = oj_services.grade(C_RE, 'c', [{'input': '0', 'expected': 'x'}])
+        assert r['verdict'] == 'RE'
+        assert r['cases'][0]['status'] == 'RE'
+
+    @requires_gcc
+    def test_crash_returns_fast_within_budget(self):
+        """只断言判对了还不够：被弹窗吊住时同样“最终会返回”，必须卡住时长。"""
+        import time
+        t0 = time.time()
+        r = oj_services.grade(C_RE, 'c', [{'input': '0', 'expected': 'x'}], per_case_timeout=5.0)
+        cost = time.time() - t0
+        assert r['verdict'] == 'RE'
+        # 含一次 gcc 编译（本机实测 ~0.6s）；被弹窗吊住则必然 >= 5s，故取 3s 为中线
+        assert cost < 3.0, f'崩溃程序耗时 {cost:.2f}s，疑似又被崩溃弹窗吊住'
+
+    def test_non_windows_helper_is_noop(self):
+        import oj.runner as runner
+        src = inspect.getsource(runner._quiet_child_errors)
+        assert "os.name != 'nt'" in src and 'except Exception' in src

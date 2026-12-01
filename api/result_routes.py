@@ -28,6 +28,17 @@ def _effective_session(exam_id, student_id, result=None):
         .order_by(ExamSession.id).first()
 
 
+def _resync_wrong_book(student_id, exam_id, session_id):
+    """v7.50 复核终判后重同步错题本（待批主观题交卷时被暂缓收录，此处补录/改判）。
+    非关键路径：失败只记日志回滚，不能把已保存成功的评分变成 500。"""
+    try:
+        from api.learning_routes import resync_wrong_after_regrade
+        resync_wrong_after_regrade(student_id, exam_id, session_id)
+    except Exception:
+        db.session.rollback()
+        logger.exception("错题本复核同步失败（非关键）exam_id=%s session_id=%s", exam_id, session_id)
+
+
 def _published(exam):
     return True if exam is None else bool(exam.results_published)
 
@@ -345,6 +356,7 @@ def api_save_grading(exam_id, student_id):
                                 Answer.query.filter_by(session_id=session.id).all())
         db.session.commit()
         invalidate_result_cache(exam_id)
+        _resync_wrong_book(student_id, exam_id, session.id)
         return jsonify({'message': f'已采纳 {accepted} 题 AI 评分', 'updated': accepted})
 
     # 逐题钳制到本题满分，防手工误填超分
@@ -382,6 +394,7 @@ def api_save_grading(exam_id, student_id):
 
     db.session.commit()
     invalidate_result_cache(exam_id)
+    _resync_wrong_book(student_id, exam_id, session.id)
     logger.info("教师 %s 保存考试 %s 学生 %s 的人工评分，更新 %d 题", user.id, exam_id, student_id, updated)
     return jsonify({'message': '评分保存成功', 'updated': updated})
 
@@ -686,4 +699,6 @@ def api_grading_batch(exam_id, question_id):
 
     db.session.commit()
     invalidate_result_cache(exam_id)
+    for sid in affected_sessions:
+        _resync_wrong_book(sess_map.get(sid), exam_id, sid)
     return jsonify({'message': f'已批量评分 {len(targets)} 份', 'updated': len(targets)})

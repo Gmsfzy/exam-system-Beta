@@ -9,7 +9,7 @@
 import os
 import subprocess
 
-from oj.runner import MAX_OUTPUT, _kill_tree, _minimal_env
+from oj.runner import MAX_OUTPUT, _kill_tree, _minimal_env, _quiet_child_errors
 
 _STDERR_CAP = 8192
 _TIMEOUT_CLAMP = (0.5, 15.0)
@@ -47,6 +47,9 @@ def _exec(argv, workdir, stdin='', timeout=5.0):
     kwargs = {}
     if os.name == 'nt':
         kwargs['creationflags'] = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+        # v7.50 关键：必须在 spawn 前屏蔽崩溃弹窗，否则 C/C++ 运行期异常会被
+        # WerFault.exe 吊住直到超时，把该判 RE 的提交误报成 TLE
+        _quiet_child_errors()
     try:
         proc = subprocess.Popen(
             argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,

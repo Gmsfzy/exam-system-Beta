@@ -6,6 +6,9 @@
         <p class="page-subtitle">不会规划也能开始：按学段选一套学习架构，导入即生成你的学习计划</p>
       </div>
       <div class="header-actions">
+        <el-button type="primary" plain @click="$router.push('/learning/dashboard?mode=free')">
+          <el-icon style="margin-right: 4px"><MagicStick /></el-icon>AI 主题规划
+        </el-button>
         <el-button text @click="$router.push('/learning/plan')">我的学习计划</el-button>
         <el-button text @click="$router.push('/learning/paths')">专业路径</el-button>
         <el-button type="primary" @click="openCreate()">

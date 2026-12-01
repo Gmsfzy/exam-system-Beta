@@ -4,23 +4,30 @@
     <template v-if="!isDetail">
       <div class="page-header">
         <div>
-          <h1 class="page-title">我的证书</h1>
-          <p class="page-subtitle">汇聚系统结业、跨模块与社会实践证书，一处纵览你的全部认证</p>
+          <h1 class="page-title">证书中心</h1>
+          <p class="page-subtitle">我的证书与同学们公开的证书广场一处纵览 · 系统结业 / 跨模块 / 社会第三方</p>
         </div>
         <div class="header-actions">
-          <el-button @click="$router.push('/learning/cert-square')">
-            <el-icon><Trophy /></el-icon>&nbsp;证书广场
-          </el-button>
-          <el-button v-if="isTeacher" @click="openReview">
-            <el-icon><Stamp /></el-icon>&nbsp;核验中心
-            <span v-if="reviewPendingCount" class="pend-dot">{{ reviewPendingCount }}</span>
-          </el-button>
-          <el-button type="primary" @click="openSubmit">
-            <el-icon><Plus /></el-icon>&nbsp;上传证书
-          </el-button>
+          <!-- v7.52 入口合并：侧栏不再分列「我的证书 / 证书广场」两项，两页之间原先靠
+               页头按钮互跳，现改为同页分区切换，选中态写进 ?tab= 才能分享链接与前后退 -->
+          <el-radio-group v-model="pane" @change="onPaneChange">
+            <el-radio-button value="mine">我的证书</el-radio-button>
+            <el-radio-button value="square">证书广场</el-radio-button>
+          </el-radio-group>
+          <template v-if="pane === 'mine'">
+            <el-button v-if="isTeacher" @click="openReview">
+              <el-icon><Stamp /></el-icon>&nbsp;核验中心
+              <span v-if="reviewPendingCount" class="pend-dot">{{ reviewPendingCount }}</span>
+            </el-button>
+            <el-button type="primary" @click="openSubmit">
+              <el-icon><Plus /></el-icon>&nbsp;上传证书
+            </el-button>
+          </template>
         </div>
       </div>
 
+      <CertificateSquare v-if="pane === 'square'" embedded />
+      <template v-else>
       <el-tabs v-model="activeTab" class="cert-tabs">
         <el-tab-pane v-for="t in tabs" :key="t.key" :name="t.key">
           <template #label>
@@ -63,6 +70,7 @@
           <el-button type="primary" @click="openSubmit">上传我的第一张证书</el-button>
         </el-empty>
       </div>
+      </template>
     </template>
 
     <!-- ══════════ 详情模式：/learning/certificates/:kind/:id ══════════ -->
@@ -270,6 +278,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import request from '../utils/request'
 import { useAuthStore } from '../stores/auth'
+import CertificateSquare from './CertificateSquare.vue'
 
 const route = useRoute()
 const router = useRouter()
@@ -277,6 +286,19 @@ const auth = useAuthStore()
 
 const isDetail = computed(() => !!(route.params.kind && route.params.id))
 const isTeacher = computed(() => auth.user?.role === 'teacher')
+
+// v7.52 入口合并：「我的证书」与「证书广场」收拢成一页两分区，分区跟着 ?tab= 走
+// （书签/历史通知里的旧地址 /learning/cert-square 由路由 redirect 到本页，不落 404）
+const pane = ref(route.query.tab === 'square' ? 'square' : 'mine')
+
+function onPaneChange(v) {
+  const query = { ...route.query }
+  if (v === 'square') query.tab = 'square'
+  else delete query.tab
+  router.replace({ path: route.path, query })
+}
+
+watch(() => route.query.tab, (t) => { pane.value = t === 'square' ? 'square' : 'mine' })
 
 const loading = ref(false)
 const items = ref([])
@@ -518,7 +540,7 @@ watch(isDetail, loadAll)
 .cert-card.k-social { border-top: 3px solid #0ea5e9; }
 .cc-icon { font-size: 34px; margin-bottom: 10px; }
 .cc-title { font-size: 16px; font-weight: 700; color: var(--text-primary); line-height: 1.4; margin-bottom: 4px;
-  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+  display: -webkit-box; -webkit-line-clamp: 2; line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .cc-sub { font-size: 12.5px; color: var(--text-muted); margin-bottom: 14px; min-height: 18px; }
 .cc-foot { display: flex; justify-content: space-between; align-items: center;
   border-top: 1px dashed var(--border-color); padding-top: 10px; font-size: 11.5px; color: var(--text-muted); }

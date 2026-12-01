@@ -1,10 +1,15 @@
 <template>
-  <div class="kg-view">
-    <div class="page-header">
+  <div class="kg-view" :class="{ 'kg-embedded': embedded }">
+    <div v-if="!embedded" class="page-header">
       <h1 class="page-title">知识图谱</h1>
       <p class="page-subtitle">知识点关系全景 · 前置依赖一目了然 · 点击节点查看详情</p>
     </div>
 
+    <!-- v7.51：选维度期间只给一行占位，不把半成品状态端给用户——旧版先闪一下
+         「按专业 + 0 个知识点 + 当前范围下还没有知识点」，再自己跳成有内容的
+         路径图，用户读到的是两句自相矛盾的引导 -->
+    <div v-if="bootstrapping" class="kg-booting">正在为你定位有内容的范围…</div>
+    <template v-else>
     <!-- 工具栏 -->
     <div class="toolbar">
       <div class="toolbar-row">
@@ -37,7 +42,7 @@
         </el-radio-group>
 
         <div class="toolbar-spacer"></div>
-        <span class="stat-text">{{ nodes.length }} 个知识点 · {{ edges.length }} 条关系</span>
+        <span class="stat-text">{{ graphLoading ? '加载中…' : `${nodes.length} 个知识点 · ${edges.length} 条关系` }}</span>
         <el-button type="primary" plain @click="openCreateKp">
           <el-icon><Plus /></el-icon> 新建知识点
         </el-button>
@@ -61,17 +66,25 @@
       </div>
     </div>
 
-    <!-- 图谱 -->
-    <el-alert v-if="!nodes.length && !graphLoading" class="kg-empty" type="info" :closable="false" show-icon
-              title="当前范围下还没有知识点"
-              description="换个专业/路径看看，或用上方「新建知识点」为一个章节沉淀第一个节点后再生成关系。" />
-    <div class="graph-card">
-      <KnowledgeGraph
-        :nodes="nodes" :edges="edges" :layout="layoutName"
-        height="560px" :editable="true"
-        @node-tap="onNodeTap" @edge-tap="onEdgeTap"
-      />
-    </div>
+    <!-- 图谱：空态只留引导条一处（旧版它与组件内的「暂无图谱数据」上下叠在
+         一起，两句话讲同一件事还互相矛盾）；el-alert 默认插槽会顶替 description，
+         所以正文写在插槽里 -->
+      <el-alert v-if="!nodes.length" class="kg-empty" type="info" :closable="false" show-icon
+                :title="graphLoading ? '正在加载图谱…' : `「${scopeName}」下还没有知识点`">
+        <p class="kg-empty-desc">{{ emptyDesc }}</p>
+        <el-button v-if="fallbackCandidate && !graphLoading" size="small" type="primary" plain @click="useFallback">
+          改看{{ fallbackCandidate.kind }}「{{ fallbackCandidate.title }}」（{{ fallbackCandidate.count }} 个知识点）
+        </el-button>
+      </el-alert>
+      <div v-else class="graph-card">
+        <KnowledgeGraph
+          :nodes="nodes" :edges="edges" :layout="layoutName"
+          height="560px" :editable="true"
+          @node-tap="onNodeTap" @edge-tap="onEdgeTap"
+        />
+        <div v-if="!edges.length" class="edge-none">这 {{ nodes.length }} 个知识点之间还没有建立任何关系</div>
+      </div>
+    </template>
 
     <!-- 节点详情对话框 -->
     <el-dialog v-model="nodeDlg" :title="currentNode?.name || '知识点详情'" width="480px">
@@ -238,6 +251,9 @@ import AIChatDialog from '../components/AIChatDialog.vue'
 const router = useRouter()
 const route = useRoute()
 
+// v7.49 知识图谱结合进「我的知识点」：内嵌于宿主页时隐去本页页头，标题交由宿主统一给出
+const props = defineProps({ embedded: { type: Boolean, default: false } })
+
 // ── 数据源与图谱 ──
 const mode = ref('major')
 const majorId = ref(null)
@@ -248,6 +264,32 @@ const nodes = ref([])
 const edges = ref([])
 const layoutName = ref('cose')
 const graphLoading = ref(false)
+// 首屏维度未定前先不渲染图谱（避开“空图→自动跳路径”的闪烁）
+const bootstrapping = ref(true)
+
+// 空态要说清「看的到底是哪个范围」与「下一步去哪」：真库实测 21 个专业里
+// 只有一个专业挂了知识点（其余 20 个选了就是一片空），光写“换个专业/路径看看”
+// 等于没说（v7.51）。
+const scopeName = computed(() => mode.value === 'path'
+  ? (paths.value.find(p => p.id === pathId.value)?.title || '当前路径')
+  : (majors.value.find(m => m.id === majorId.value)?.name || '当前专业'))
+const emptyDesc = computed(() => mode.value === 'path'
+  ? '这条路径还没有引用知识点，可先去路径详情加入学习节点，或改看下方有内容的范围。'
+  : '该专业下还没有沉淀知识点，可改看下方有内容的范围，或用「新建知识点」为一个章节沉淀第一个节点。')
+// 挑一份真能看出关系的路径做候选（bestPath 同源：按 nodes_count 降序）
+const fallbackCandidate = computed(() => {
+  const p = bestPath()
+  if (!p || (mode.value === 'path' && p.id === pathId.value)) return null
+  return { kind: '路径', title: p.title, count: p.nodes_count, run: () => pickPath(p.id) }
+})
+
+function pickPath(id) {
+  mode.value = 'path'
+  pathId.value = id
+  loadGraph()
+}
+
+const useFallback = () => fallbackCandidate.value?.run?.()
 
 // ── AI 助手上下文 ──
 const aiContext = computed(() => {
@@ -511,26 +553,32 @@ const bestPath = () => (paths.value || [])
   .sort((a, b) => (b.nodes_count || 0) - (a.nodes_count || 0))[0] || null
 
 onMounted(async () => {
-  // 支持 ?path_id= 直达：自动切到“按路径”模式并加载该路径的知识图谱（自由主题闭环会导流到这里）
-  const qpid = Number(route.query.path_id)
-  if (qpid) {
-    mode.value = 'path'
-    await loadPaths()
-    pathId.value = qpid
-    loadGraph()
-    return
-  }
-  // 默认维度不再写死「按专业」：专业树未必挂过知识点，图谱多由学习路径产生，
-  // 落错维度首屏就是一片空图，看着像功能坏了。先试专业，空了再取有节点的路径。
-  await Promise.all([loadMajors(), loadPaths()])
-  if (majorId.value) await loadGraph()
-  if (!nodes.value.length) {
-    const p = bestPath()
-    if (p) {
+  // 整个选维度过程不渲染，结束后才把图谱交给用户：否则首屏会先闪一下
+  // 「0 个知识点 + 空态引导」再自动跳成有内容的路径图（v7.51）。
+  try {
+    // 支持 ?path_id= 直达：自动切到“按路径”模式并加载该路径的知识图谱（自由主题闭环会导流到这里）
+    const qpid = Number(route.query.path_id)
+    if (qpid) {
       mode.value = 'path'
-      pathId.value = p.id
+      await loadPaths()
+      pathId.value = qpid
       await loadGraph()
+      return
     }
+    // 默认维度不再写死「按专业」：专业树未必挂过知识点，图谱多由学习路径产生，
+    // 落错维度首屏就是一片空图，看着像功能坏了。先试专业，空了再取有节点的路径。
+    await Promise.all([loadMajors(), loadPaths()])
+    if (majorId.value) await loadGraph()
+    if (!nodes.value.length) {
+      const p = bestPath()
+      if (p) {
+        mode.value = 'path'
+        pathId.value = p.id
+        await loadGraph()
+      }
+    }
+  } finally {
+    bootstrapping.value = false
   }
 })
 </script>
@@ -540,6 +588,7 @@ onMounted(async () => {
   padding: 20px;
   max-width: 1200px;
 }
+.kg-embedded { padding: 0; max-width: none; }
 
 .page-header {
   margin-bottom: 20px;
@@ -635,6 +684,24 @@ onMounted(async () => {
 }
 
 .kg-empty { margin-bottom: 12px; }
+
+.kg-booting {
+  padding: 26px 18px;
+  background: var(--bg-card);
+  border: 1px solid var(--border-color);
+  border-radius: 14px;
+  color: var(--text-muted);
+  font-size: 13px;
+}
+
+.kg-empty-desc { margin: 0 0 8px; font-size: 13px; line-height: 1.6; }
+
+.edge-none {
+  font-size: 12px;
+  color: var(--text-muted);
+  text-align: center;
+  padding: 4px 8px 6px;
+}
 
 .detail-meta {
   display: flex;

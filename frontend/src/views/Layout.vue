@@ -568,29 +568,32 @@ const iconMap = {
 // 自主学习侧边栏：原本 18 个页面平铺太长，压缩为分组手风琴呈现（同时只开一组），父项点击只负责展开/收起，跳转一律由子项触发；
 // 侧边栏收起时用浮层列出子项。
 // 新增页面请归到对应分组的 children，不要再平铺回顶层。
-// v7.40 瘦身：学习首页已并入今日学习（模块导航在页面底部），学习规划向导改从学习计划页进入。
+// v7.40 瘦身：学习首页已并入今日学习（模块导航在页面底部）。
 // v7.44 整合：证书归入「学习成果」（成果 = 心得 / 论文 / 证书同一心智）；学习广场（公开资料浏览页）下线。
+// v7.49 归档：规划组收敛为两子项——学习规划仓（页内含 AI 主题规划向导入口）+ 专业路径；
+// 学习计划移到「学习动态」组；AI 主题规划（/learning/dashboard）不再单列一级入口，改由学习规划仓页内按钮进入。
+// v7.49 知识库：知识图谱（/learning/graph）结合进「我的知识点」第三视图，我的知识点（含图谱）并入「学习动态」，知识库组仅留资料库。
+// v7.52 成果组收敛为三项：我的证书 + 证书广场 合并为「证书中心」（页内 ?tab=square 分区切换）。
 const learningGroups = [
   {
     key: 'plan', label: '学习规划', icon: iconMap.Compass,
     children: [
       { path: '/learning/repository', label: '学习规划仓' },
       { path: '/learning/paths', label: '专业路径' },
-      { path: '/learning/plan', label: '学习计划' },
     ]
   },
   {
     key: 'overview', label: '学习动态', icon: iconMap.Reading,
     children: [
       { path: '/learning/today', label: '今日学习' },
+      { path: '/learning/plan', label: '学习计划' },
+      { path: '/learning/my-knowledge', label: '我的知识点' },
       { path: '/learning/report', label: '学习报告' },
     ]
   },
   {
     key: 'knowledge', label: '知识库', icon: iconMap.Collection,
     children: [
-      { path: '/learning/graph', label: '知识图谱' },
-      { path: '/learning/my-knowledge', label: '我的知识点' },
       { path: '/learning/materials', label: '资料库' },
     ]
   },
@@ -613,8 +616,9 @@ const learningGroups = [
     children: [
       { path: '/learning/insights', label: '学习心得' },
       { path: '/learning/papers', label: '学术论文' },
-      { path: '/learning/certificates', label: '我的证书' },
-      { path: '/learning/cert-square', label: '证书广场' },
+      // v7.52 入口合并：「我的证书」与「证书广场」本就是同一堆证书的两个视角（自己的/别人公开的），
+      // 分两行会让侧栏看起来还有两个不相干的功能；现收成一个「证书中心」，页内分区切换
+      { path: '/learning/certificates', label: '证书中心' },
     ]
   },
 ]
