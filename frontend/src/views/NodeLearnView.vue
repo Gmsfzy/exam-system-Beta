@@ -116,7 +116,13 @@
               </el-button>
             </div>
           </div>
-          <el-empty v-if="questions.length === 0" description="该知识点暂无关联题目" :image-size="70" />
+          <!-- v7.55 两种「没题」要分开说：节点压根没关联知识点（练习退章节筛题，能用），
+               以及知识点存在但 question_knowledge_point 里没行（practice/start 必回 404，
+               和 v7.54「我的知识点」同根因）——后者就地给挂题入口，挂完就能开练 -->
+          <el-empty v-if="!node.knowledge_point_id" description="本节点未关联知识点，练习将按章节筛题" :image-size="70" />
+          <el-empty v-else-if="questions.length === 0" description="该知识点暂无关联题目" :image-size="70">
+            <el-button size="small" type="warning" plain @click="openBind">给该知识点挂题</el-button>
+          </el-empty>
           <div v-else class="question-list">
             <div v-for="(q, i) in questions" :key="q.id" class="question-item">
               <span class="q-index">{{ i + 1 }}</span>
@@ -243,6 +249,9 @@
         </template>
       </el-dialog>
     </template>
+
+    <!-- v7.55 挂题面板与「我的知识点」、知识图谱共用同一组件 -->
+    <KpQuestionBindDialog ref="bindRef" :major-id="path?.major_id" @bound="loadQuestions" />
   </div>
 </template>
 
@@ -252,6 +261,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { ArrowLeft, Plus, VideoPlay, Link, EditPen, Document, AlarmClock, MagicStick } from '@element-plus/icons-vue'
 import request from '../utils/request'
+import KpQuestionBindDialog from '../components/KpQuestionBindDialog.vue'
 
 const route = useRoute()
 const router = useRouter()
@@ -469,6 +479,11 @@ const loadQuestions = async () => {
   } catch (e) { questions.value = [] }
 }
 
+// v7.55 就地挂题：面板内部已报「已挂 N 道题」，这里只靠 @bound=loadQuestions 重拉题集，
+// 把「暂无关联题目」空态自动切回题目列表，不再叠第二条 toast
+const bindRef = ref(null)
+const openBind = () => { if (node.value) bindRef.value?.open(node.value) }
+
 const updateProgress = async (status) => {
   if (!enrollmentId.value) return
   try {
@@ -492,10 +507,17 @@ const openVideo = (r) => {
 const startNodePractice = async () => {
   if (!node.value) return
   const payload = { count: 10, title: `节点练习 · ${node.value.title}` }
-  if (node.value.knowledge_point_id) {
+  // v7.55 先看知识点有没有挂上题再决定走哪条筛题路：KP 存在但零题时后端会直接 404，
+  // 不再盲发请求，而是就地弹挂题面板（chapter_id 兜底只在真没 KP 时才轮到）
+  const kpLinked = node.value.knowledge_point_id && questions.value.length
+  if (kpLinked) {
     payload.knowledge_point_id = node.value.knowledge_point_id
+    payload.count = Math.min(10, questions.value.length)
   } else if (node.value.chapter_id) {
     payload.chapter_id = node.value.chapter_id
+  } else if (node.value.knowledge_point_id) {
+    openBind()
+    return
   } else {
     ElMessage.warning('该节点未关联知识点或章节，无法出题')
     return

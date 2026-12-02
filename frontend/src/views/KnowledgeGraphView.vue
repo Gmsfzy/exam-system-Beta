@@ -103,7 +103,10 @@
             </div>
             <div v-if="nodeQuestions.length > 5" class="dq-more">等 {{ nodeQuestions.length }} 道题</div>
           </template>
-          <div v-else-if="!loadingQ" class="dq-empty">该知识点暂无关联题目</div>
+          <div v-else-if="!loadingQ" class="dq-empty">
+            该知识点暂无关联题目
+            <el-button size="small" text type="warning" @click="openBind">去挂题 →</el-button>
+          </div>
         </div>
         <!-- v7.43 方案 A5：节点弹层露出本人资产（资料/笔记），全部复用现端点，后端零改动 -->
         <div class="detail-assets" v-loading="loadingAssets">
@@ -130,7 +133,12 @@
         </div>
       </template>
       <template #footer>
-        <el-button v-if="currentNode" type="primary" @click="practiceFromKp">针对此知识点练习</el-button>
+        <!-- v7.55 没题就别说「练习」：该 KP 在 question_knowledge_point 里没行时
+             practice/start 必回 404（与 v7.54「我的知识点」同一根因），这里改成给挂题入口 -->
+        <el-button v-if="currentNode && nodeQuestions.length" type="primary"
+                   @click="practiceFromKp">针对此知识点练习（可选 {{ nodeQuestions.length }} 题）</el-button>
+        <el-button v-if="currentNode && !loadingQ && !nodeQuestions.length" type="warning"
+                   @click="openBind">先给该知识点挂题</el-button>
         <el-button type="danger" plain :disabled="!currentNode" @click="deprecateKp">下线该知识点</el-button>
         <el-button @click="nodeDlg = false">关闭</el-button>
       </template>
@@ -236,6 +244,10 @@
 
     <!-- AI 学习助手 -->
     <AIChatDialog :context="aiContext" :suggestions="aiSuggestions" />
+
+    <!-- v7.55 挂题面板（与「我的知识点」、节点学习页共用）：只有专业维度才拿 majorId 筛候选，
+         路径维度下 majorId 是不相关的残留值（实测它默认停在 majors[0]），传进去会把候选筛空 -->
+    <KpQuestionBindDialog ref="bindRef" :major-id="mode === 'major' ? majorId : null" @bound="onQuestionsBound" />
   </div>
 </template>
 
@@ -247,6 +259,7 @@ import { Plus, Connection, Right } from '@element-plus/icons-vue'
 import request from '../utils/request'
 import KnowledgeGraph from '../components/KnowledgeGraph.vue'
 import AIChatDialog from '../components/AIChatDialog.vue'
+import KpQuestionBindDialog from '../components/KpQuestionBindDialog.vue'
 
 const router = useRouter()
 const route = useRoute()
@@ -406,12 +419,26 @@ const practiceFromKp = async () => {
   try {
     const res = await request.post('/api/learning/practice/start', {
       knowledge_point_id: currentNode.value.id,
-      count: 10,
+      count: Math.min(10, nodeQuestions.value.length || 10),
       title: `知识点练习 · ${currentNode.value.name}`,
     })
     nodeDlg.value = false
     router.push(`/learning/practice/${res.data.session_id}`)
   } catch (e) { /* 拦截器已提示 */ }
+}
+
+// v7.55 就地挂题：挂完重拉本节点题集，按钮文案从「先挂题」切回「针对此知识点练习」
+const bindRef = ref(null)
+const openBind = () => { if (currentNode.value) bindRef.value?.open(currentNode.value) }
+const onQuestionsBound = async () => {
+  if (!currentNode.value) return
+  loadingQ.value = true
+  try {
+    const res = await request.get(`/api/learning/knowledge-points/${currentNode.value.id}/questions`)
+    nodeQuestions.value = res.data || []
+  } catch (e) { nodeQuestions.value = [] }
+  loadingQ.value = false
+  // 不再补第二条 toast：组件内部已报「已挂 N 道题」，叠两条只会遮挡画面
 }
 
 const deprecateKp = async () => {

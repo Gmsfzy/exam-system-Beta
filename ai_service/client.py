@@ -179,11 +179,14 @@ class AIClient:
                 if delta:
                     yield delta
 
-    def generate_question(self, major: str, question_type: str, difficulty: str, count: int = 5, description: str = None, source: str = 'ai', timeout: int = None):
+    def generate_question(self, major: str, question_type: str, difficulty: str, count: int = 5, description: str = None, source: str = 'ai', timeout: int = None, kp_names: list = None):
         """AI批量生成考试题目，返回可直接loads的纯JSON数组字符串
 
         timeout：本次出题的读超时。推理模型下 5 道题实测近 75s，
         不给就会沿用 60s 默认值每次掐断，由调用方按道数算好传进来。
+        kp_names（v7.55）：该专业已有知识点名称候选。旧版让 AI 自由拟 knowledge
+        标签，与库里 KnowledgePoint.name 没有约束关系，因而永远匹配不上、挂不进
+        知识图谱；给出候选后 AI 会优先复用已有叫法。
         """
         # 题型/中文名单一事实源：QuestionTypeEnum/DifficultyEnum（v4.7 收敛，不再自带映射）
         from database.models import QuestionTypeEnum, DifficultyEnum
@@ -210,6 +213,13 @@ class AIClient:
         # 出题描述
         desc_hint = f"\\n出题描述：{description}" if description else ""
 
+        # v7.55 已有知识点候选：不强制只选这些（题目本身可能超出当前知识点体系），
+        # 但要求能对上就直接复用原名，否则自动挂接（按名称精确匹配）一条都命中不了
+        kp_hint = ''
+        if kp_names:
+            kp_hint = ("\n7. 本专业已有以下知识点，题目的 knowledge 标签能对上就原样复用其中 1-3 个"
+                       "（不要改字、不加描述），确实对不上再自拟：\n   " + '、'.join(kp_names[:60]))
+
         # 根据来源类型调整提示词
         if source == 'past':
             source_hint = "请参考历年真题风格生成题目，题目结构、难度分布、考察重点要符合真实考试真题的特点"
@@ -226,6 +236,7 @@ class AIClient:
 4. 知识点标签要准确匹配
 5. 解析要详细、易懂，帮助学生理解
 6. {source_hint}
+{kp_hint}
 {desc_hint}
 
 严格仅输出JSON数组，禁止任何外层对象、文字说明、markdown、换行注释。

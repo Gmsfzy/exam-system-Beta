@@ -48,8 +48,18 @@ def ai_generate_questions(session, major_id: int, question_type: str, difficulty
 
     started = time.time()
     try:
+        # v7.55 把该专业现有知识点名当候选喂给出题提示词，让 AI 优先复用已有叫法，
+        # 下面生完后的自动挂接（名称精确匹配）才有的放矢。拿不到候选不影响出题，
+        # 退化成旧行为（自由标签、不自动挂）就好，不能为了挂题把主流程带倒。
+        try:
+            from api.learning_engine import kp_names_of_major
+            kp_pool = kp_names_of_major(session, major_id)
+        except Exception:
+            logger.exception("读取知识点候选失败（不影响出题）major=%s", major_id)
+            kp_pool = []
         result = ai_client.generate_question(major.name, question_type, difficulty, count,
-                                             description, source, timeout=exam_timeout(count))
+                                             description, source, timeout=exam_timeout(count),
+                                             kp_names=kp_pool)
         clean_text = clean_json_text(result)
         questions = []
 
@@ -72,7 +82,23 @@ def ai_generate_questions(session, major_id: int, question_type: str, difficulty
                     session.add(question)
                     questions.append(question)
         session.commit()
-        logger.info(f"Successfully generated {len(questions)} questions（用时 {time.time() - started:.1f}s）")
+        # v7.55 AI 出题同步写知识点关联：旧版只存 knowledge 自由字符串，从不写
+        # question_knowledge_point，而掌握度/图谱/节点练习/针对知识点抽题全从关联表取题
+        # —— AI 生的题看着进了题库，其实永远不参与学习闭环。这里按标签名匹配同专业
+        # active 知识点补挂；匹配不到就不挂（不自动建 KP，出题时没有章节上下文）。
+        # 挂题是附带收益：单独兜异常，不能把「题已入库」误报成「生成失败」。
+        linked = 0
+        try:
+            from api.learning_engine import link_question_kps_by_names
+            for question in questions:
+                linked += len(link_question_kps_by_names(
+                    session, question, question.knowledge, major_id=major_id))
+            session.commit()
+        except Exception as e:
+            session.rollback()
+            logger.warning("AI 出题自动挂知识点失败（题目已正常入库）: %s", e)
+        logger.info(f"Successfully generated {len(questions)} questions"
+                    f"（自动挂接知识点 {linked} 条关联）（用时 {time.time() - started:.1f}s）")
         return questions
     except json.JSONDecodeError as e:
         logger.error(f"AI returned invalid JSON（{count} 道，用时 {time.time() - started:.1f}s）: {str(e)}", exc_info=True)

@@ -6,6 +6,7 @@
 所有函数只操作传入 session 上下文内的数据，不自行 commit（由调用方控制事务边界）。
 """
 import math
+import re
 from datetime import timedelta
 
 from sqlalchemy import func
@@ -13,7 +14,7 @@ from sqlalchemy import func
 from database import db
 from database.models import (
     KnowledgeMastery, ReviewItem, StudyCheckin, StudyPlan, StudyPlanTask,
-    question_knowledge_point, KnowledgePoint,
+    question_knowledge_point, KnowledgePoint, Chapter, Course,
 )
 from utils.logger import logger
 from utils.timeutil import utcnow, local_today
@@ -95,25 +96,123 @@ def kp_ids_of_question(question_id):
     return [r[0] for r in rows]
 
 
-def resolve_kp_ids_by_names(names):
+def resolve_kp_ids_by_names(names, major_id=None):
     """把一组名称（社区标签/悬赏知识点字符串）按精确匹配解析为知识点 ID 列表。
 
     跨模块掌握度信号入口用：社区被采纳解答、悬赏中标答案的知识点名称可能只是
     自由文本，能匹配上库里的 KnowledgePoint.name 才计入掌握度，匹配不上忽略。
     去重、忽略空值与大小写差异。
+    major_id（v7.55 AI 出题用）：限定只认同该专业下的知识点。KnowledgePoint 的唯一
+    约束是 (chapter_id, name)，同名知识点会在不同专业/章节下各有一行，不限定专业
+    就会把题挂到别人的知识点上，污染该专业的掌握度与图谱。
     """
     cleaned = []
     for n in (names or []):
         s = str(n or '').strip()
-        if s and s not in cleaned:
+        # name 列宽 80：AI 偶尔会把整句解释当作一个标签返回，超长直接丢弃而不是截断后误匹配
+        if s and len(s) <= 80 and s not in cleaned:
             cleaned.append(s)
     if not cleaned:
         return []
-    rows = db.session.query(KnowledgePoint.id).filter(
+    q = db.session.query(KnowledgePoint.id).filter(
         KnowledgePoint.status == 'active',
         func.lower(KnowledgePoint.name).in_([s.lower() for s in cleaned]),
-    ).all()
-    return [r[0] for r in rows]
+    )
+    if major_id:
+        q = q.join(Chapter, KnowledgePoint.chapter_id == Chapter.id) \
+             .join(Course, Chapter.course_id == Course.id) \
+             .filter(Course.major_id == major_id)
+    return [r[0] for r in q.all()]
+
+
+# 知识点标签切分：AI 返回的 knowledge 字段是个自由串，分隔符不固定（英文逗号为主，
+# 实测也大量出现顿号/中文逗号/分号/换行），这里一次归一，不把分隔符负担丢给调用方
+_KP_TAG_SPLIT = re.compile(r'[,，;；、/\n\r]+')
+
+# 单题最多挂几个知识点：AI 一句 knowledge 里常塞七八个标签，全挂上去只会让图谱密到不可读
+_KP_LINK_PER_QUESTION = 5
+
+
+def split_knowledge_tags(text):
+    """把「冒泡排序, 时间复杂度」这类自由字符串切成标签列表（去空、保序）"""
+    out = []
+    for part in _KP_TAG_SPLIT.split(str(text or '')):
+        s = part.strip()
+        if s and s not in out:
+            out.append(s)
+    return out
+
+
+def link_question_kps_by_names(session, question, knowledge_text, major_id=None,
+                               limit=_KP_LINK_PER_QUESTION):
+    """按 knowledge 字符串把题目挂进 question_knowledge_point（AI 出题落库用）。
+
+    背景：知识点闭环（掌握度、图谱着色、节点练习、针对知识点抽题）全从关联表取题，
+    而 AI 出题只写 Question.knowledge 旧字符串字段、从不写关联表，于是新生成的题
+    永远进不了闭环（v7.54 实测真库关联表 0 行）。本函数做名称匹配兜底：
+      - 只认同专业 active 知识点，匹配不上就默默不挂（不自动建 KP：
+        KnowledgePoint.chapter_id 非空，而 AI 出题时根本没有章节上下文，硬建只能造脏数据）；
+      - 已挂的跳过，不产生重复行；最多挂 limit 个；
+      - 不自己 commit（本模块约定，事务边界由调用方掌握），挂题失败也不该影响题本身入库。
+    返回实际挂上的知识点 ID 列表。
+    """
+    if not question or not getattr(question, 'id', None):
+        return []
+    ids = resolve_kp_ids_by_names(split_knowledge_tags(knowledge_text), major_id=major_id)
+    if not ids:
+        return []
+    exist = {k.id for k in (question.knowledge_points or [])}
+    bound = []
+    for kp in KnowledgePoint.query.filter(KnowledgePoint.id.in_(ids)).all():
+        if kp.id in exist:
+            continue
+        if len(bound) >= limit:
+            break
+        question.knowledge_points.append(kp)
+        bound.append(kp.id)
+    if bound:
+        session.flush()
+    return bound
+
+
+# 出题提示词里的候选知识点上限：上百个名称全塞进去只会挤占输出预算、拉高延迟，
+# 60 个足够让 AI 优先复用已有名称（与图谱同口径按 id 升序取前面的章节）
+_KP_PROMPT_CANDIDATES = 60
+
+
+def kp_names_of_major(session, major_id, limit=_KP_PROMPT_CANDIDATES):
+    """该专业下 active 知识点名称列表（去重保序）。
+
+    v7.55 与 link_question_kps_by_names 配套用：名称匹配只能碰运气，把现有知识点
+    名当作候选喂给出题提示词，AI 才会优先复用而不是自拟一个新叫法，
+    新生成的题才能真正挂进知识图谱。
+    """
+    if not major_id:
+        return []
+    rows = (session.query(KnowledgePoint.name)
+            .join(Chapter, KnowledgePoint.chapter_id == Chapter.id)
+            .join(Course, Chapter.course_id == Course.id)
+            .filter(Course.major_id == major_id, KnowledgePoint.status == 'active')
+            .order_by(KnowledgePoint.id).limit(limit).all())
+    out = []
+    for (name,) in rows:
+        s = (name or '').strip()
+        if s and s not in out:
+            out.append(s)
+    return out
+
+
+def kp_linked_question_count(session, question_ids):
+    """一批题目里已挂上知识点的题数（不是关联条数），给 AI 出题的回执文案用。
+
+    只统计传进来的这批题，不反查全库，避免把别人已挂的题也算成本次成果。
+    """
+    ids = [i for i in (question_ids or []) if i]
+    if not ids:
+        return 0
+    rows = session.query(question_knowledge_point.c.question_id).filter(
+        question_knowledge_point.c.question_id.in_(ids)).distinct().all()
+    return len(rows)
 
 
 # ── 薄弱点自适应推荐（复用掌握度地基，只推已有题、不动态生成）──────────────

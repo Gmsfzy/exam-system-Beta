@@ -61,6 +61,24 @@ def api_ai_generate():
         cost = time.time() - started
         logger.info("AI 出题成功 major=%s type=%s count=%d 用时=%.1fs",
                     major_name, question_type, len(questions), cost)
+        # v7.55 回报挂接结果：题目只有进了 question_knowledge_point 才参与掌握度/
+        # 图谱/节点练习闭环，而自动挂接靠的是标签名匹配现有知识点——没匹配上就得告诉
+        # 教师去补挂，而不是让他以为“生完就能练”。拿不到题 id（替身/异常）时整段略过，
+        # 不编一个假的 0 出来误导。
+        qids = [getattr(q, 'id', None) for q in questions]
+        qids = [i for i in qids if i]
+        kp_linked = None
+        if qids:
+            try:
+                from api.learning_engine import kp_linked_question_count
+                kp_linked = kp_linked_question_count(db.session, qids)
+            except Exception:
+                logger.exception("AI 出题挂接结果统计失败（不影响出题）major=%s", major_name)
+        kp_note = ''
+        if kp_linked is not None:
+            kp_note = (f'其中 {kp_linked} 道已自动挂接知识点。' if kp_linked else
+                       '但未匹配到已有知识点，这些题暂时进不了掌握度与图谱闭环，'
+                       '请到「知识库 · 我的知识点」手动挂题。')
         # 生成成功后给操作教师发站内通知：commit 后由 notify_socket ORM 事件自动实时
         # 推送 new_notification，铃铛角标与弹框即时更新；related_type='question' 前端
         # 点击直达题库页。AI 调用耗时较长，教师切走页面也能回来看到结果。
@@ -71,14 +89,15 @@ def api_ai_generate():
                 user.id,
                 f'AI 出题完成：{len(questions)} 道',
                 f'「{course_label}」的 {QuestionTypeEnum.label(question_type)}·'
-                f'{DifficultyEnum.label(difficulty)} 共 {len(questions)} 道题目已生成，可前往题库查看。',
+                f'{DifficultyEnum.label(difficulty)} 共 {len(questions)} 道题目已生成，可前往题库查看。{kp_note}',
                 type=NotificationTypeEnum.SUCCESS,
                 related_type='question',
             )
         except Exception:
             logger.exception("AI 出题成功但完成通知落库失败 major=%s", major_name)
             db.session.rollback()
-        return jsonify({'message': f'成功生成{len(questions)}道题目', 'count': len(questions)})
+        return jsonify({'message': f'成功生成{len(questions)}道题目', 'count': len(questions),
+                        'kp_linked': kp_linked})
     except AITimeoutError as e:
         # 超时与配置错误分开报：超时是“AI 还没写完”，该减道数或稍后重试；
         # 让用户去翻 AI 服务配置只会白排查一轮密钥。

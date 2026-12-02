@@ -210,7 +210,23 @@ const generateQuestions = async () => {
       question_mode: form.value.question_mode
     }, { timeout: examTimeoutMs() })
     
-    ElMessage.success(res.data.message)
+    // v7.55 出题只是第一步：题没挂上知识点就进不了掌握度/图谱/节点练习闭环。
+    // 后端本次回 kp_linked（自动挂接上的题数）；拿不到（旧后端/统计异常）就维持原来那句提示
+    const kpLinked = res.data.kp_linked
+    if (kpLinked === 0) {
+      ElMessage.warning({
+        message: `已生成 ${res.data.count} 道题目，但未匹配到已有知识点，按知识点练题会抽不到它们——` +
+                 '请到「知识库 · 我的知识点」挂题，或先在知识图谱建好同名知识点再出题',
+        duration: 9000,
+      })
+    } else if (kpLinked) {
+      ElMessage.success({
+        message: `${res.data.message}，其中 ${kpLinked} 道已自动挂接知识点`,
+        duration: 5000,
+      })
+    } else {
+      ElMessage.success(res.data.message)
+    }
     history.value.unshift({
       time: startTime.toLocaleString(),
       major: form.value.major_name,
