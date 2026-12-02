@@ -340,10 +340,10 @@
         <el-form-item label="选项" v-if="showOptions">
           <div class="options-editor">
             <div v-for="(opt, idx) in optionList" :key="idx" class="option-row">
-              <span class="option-letter">{{ ['A','B','C','D','E','F','G','H'][idx] }}</span>
+              <span class="option-letter">{{ rowLetters[idx] }}</span>
               <el-input 
                 v-model="optionList[idx]" 
-                :placeholder="`选项 ${['A','B','C','D','E','F','G','H'][idx]}`" 
+                :placeholder="rowLetters[idx] ? `选项 ${rowLetters[idx]}` : '选项（留空则不占字母）'" 
                 class="option-input"
               />
               <el-button 
@@ -362,7 +362,25 @@
               @click="addOption"
               class="add-option-btn"
             >添加选项</el-button>
-            <small class="text-muted d-block mt-2">答案请填写选项字母，如：A 或 AB</small>
+          </div>
+        </el-form-item>
+
+        <!-- v7.56 收尾：选项题一直「无处填正确答案」——showTextAnswer 把 optionTypes 排除在外，
+             选项区只留一句「答案请填写选项字母」的文案，教师手建单选/多选题时根本没地方选答案
+             （只能事后改库或用导入）。这里按题型给单选/多选两个控件，存的仍是 `A` / `AB` 这样的字母串，
+             与 exam_engine.check_objective 的判分口径（剥非字母 + 排序去重）一致。 -->
+        <el-form-item label="正确答案" v-if="showOptions">
+          <div class="answer-picker">
+            <el-radio-group v-if="form.type === 'single_choice'" v-model="form.answer">
+              <el-radio v-for="o in optionLetters" :key="o.letter" :value="o.letter">{{ o.letter }}</el-radio>
+            </el-radio-group>
+            <el-checkbox-group v-else v-model="answerLetters">
+              <el-checkbox v-for="o in optionLetters" :key="o.letter" :value="o.letter">{{ o.letter }}</el-checkbox>
+            </el-checkbox-group>
+            <small v-if="!optionLetters.length" class="text-muted d-block mt-2">先在上方填写选项内容，这里才会出现可选字母</small>
+            <small v-else class="text-muted d-block mt-2">
+              {{ form.type === 'single_choice' ? '点字母即选中正确答案' : '可多选，选中项按字母序拼接后存入（如 AB）' }}
+            </small>
           </div>
         </el-form-item>
 
@@ -635,6 +653,28 @@ const answerPlaceholder = computed(() => {
 
 const optionList = ref(['', '', '', ''])
 
+// 答案字母必须与 buildOptions 同口径（先去掉空行再编号），否则中间删掉一行时
+// 教师勾的 A 会存到错位选项上，判题就对不上。上限 8 与选项行渲染的字母表一致。
+const OPTION_LETTERS = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H']
+const optionLetters = computed(() => optionList.value
+  .map(o => String(o || '').trim())
+  .filter(Boolean)
+  .map((text, i) => ({ letter: OPTION_LETTERS[i] || '?', text })))
+
+// 选项行的字母也必须跟 compact 后的下标一致（旧写法按原始行号发字母，
+// 中间留一行空行时，屏上写的 D 存库里其实是 C，勾的答案与选项错位）。
+// 空行不占字母，因此无字母可显。
+const rowLetters = computed(() => {
+  let n = 0
+  return optionList.value.map(o => String(o || '').trim() ? (OPTION_LETTERS[n++] || '?') : '')
+})
+
+// 多选题走 checkbox-group，需要一个数组模型；answer 列存的是字母串，故读写各洗一次。
+const answerLetters = computed({
+  get: () => Array.from(new Set(String(form.value.answer || '').toUpperCase().replace(/[^A-Z]/g, ''))),
+  set: (arr) => { form.value.answer = [...(arr || [])].sort().join('') }
+})
+
 const stats = computed(() => [
   { label: '总题目数', value: questions.value.length, icon: 'Document', bg: 'linear-gradient(135deg, #667eea 0%, #764ba2 100%)' },
   { label: QUESTION_TYPE_LABELS.single_choice, value: questions.value.filter(q => q.type === 'single_choice').length, icon: 'DocumentChecked', bg: 'linear-gradient(135deg, #11998e 0%, #38ef7d 100%)' },
@@ -688,6 +728,10 @@ const handleMajorChangeInForm = () => {
 const handleTypeChange = () => {
   if (!optionTypes.includes(form.value.type) && form.value.type !== 'true_false') {
     optionList.value = ['', '', '', '']
+  }
+  // 多选改成单选时，已选的多个答案得退回去；字母串本身两种题型兼容，不清空其他题型的答案。
+  if (form.value.type === 'single_choice' && String(form.value.answer || '').length > 1) {
+    form.value.answer = form.value.answer.charAt(0)
   }
 }
 

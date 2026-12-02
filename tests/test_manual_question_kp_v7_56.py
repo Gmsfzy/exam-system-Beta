@@ -24,6 +24,11 @@ Question(...) 构造里根本没有 knowledge 关键字），于是手建的题�
   「知识点：」行），逐题挂、逐题 commit，单题异常不废掉整批；回执 kp_linked 是**题数**口径
   （复用 kp_linked_question_count，与 AI 出题一致）。
 - 前端建题/编辑弹窗必须有知识点输入项，且切串口径全页只一处。
+
+收尾的两处遗留（本轮实测撞到，用户要求不再另开版本条目）：
+- 选项题（单选/多选）弹窗原本没有正确答案输入项，showTextAnswer 把 optionTypes 排除在外，
+  只剩一句提示文案；现在按题型给 radio/checkbox，存的仍是 `A` / `AB` 字母串，与判分口径一致。
+- 课程/专业下拉未选回传空串会把建题请求打成 500（PG 上 Integer 列），两侧各洗一次。
 """
 import io
 import os
@@ -590,4 +595,43 @@ class TestBlankSelectGuard:
         with open(vue, encoding='utf-8') as f:
             text = f.read()
         assert 'form.value.course_id = null' in text, \
-            '提交前要把未选中的空串洗成 null，否则 PG 上建题直接 500'
+            '未选中的下拉要在提交前洗成 null，否则 PG 上建题直接 500'
+
+
+# ── 收尾遗留一：选项题必须有地方填正确答案 ────────────────
+class TestOptionAnswerInput:
+    """浏览器实测发现的既有缺陷：`showTextAnswer` 对 optionTypes 返回 false，
+    而选项区只有一句「答案请填写选项字母」的文案——教师从 UI 手建单选/多选题时
+    无处填正确答案（而 `answer` 列恰恰是 `check_objective` 判分的依据）。"""
+
+    ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+    def _vue(self):
+        with open(os.path.join(self.ROOT, 'frontend', 'src', 'views', 'QuestionList.vue'),
+                  encoding='utf-8') as f:
+            return f.read()
+
+    def test_option_types_have_answer_input(self):
+        text = self._vue()
+        assert 'v-if="showOptions"' in text and '正确答案' in text, \
+            '选项题必须有自己的答案输入项，不能只留一句文案' 
+        assert '<el-radio-group v-if="form.type === ' in text, '单选题给 radio'
+        assert 'v-model="answerLetters"' in text, '多选题给 checkbox，需一个数组模型'
+
+    def test_answer_letters_shape_and_letter_source(self):
+        text = self._vue()
+        assert text.count('const OPTION_LETTERS') == 1, '字母表全页只能一份'
+        assert "['A','B','C','D','E','F','G','H'][idx]" not in text, \
+            '行标签不能再按原始行号发字母：buildOptions 会剔掉空行，屏上的 D 存库里其实是 C'
+        assert "sort().join('')" in text, '多选要按字母序拼成 AB 这样的串（判分侧排序去重）'
+        assert "form.value.type === 'single_choice'" in text, '多选改单选时得把多答案退回去'
+
+    def test_letter_string_matches_backend_grading(self):
+        """前端存的格式必须能被现有判分函数直接认。"""
+        from api.exam_engine import check_objective
+        assert check_objective('single_choice', 'A', 'A')[0] is True
+        assert check_objective('single_choice', 'B', 'A')[0] is False
+        # 拼接顺/分隔/大小写都不影响多选判分，所以 radio/checkbox 存 'AB' 安全
+        assert check_objective('multiple_choice', 'AB', 'BA')[0] is True
+        assert check_objective('multiple_choice', 'a,b', 'AB')[0] is True
+        assert check_objective('multiple_choice', 'A', 'AB')[0] is False
