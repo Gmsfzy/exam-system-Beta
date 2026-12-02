@@ -185,13 +185,13 @@
     <div class="panel">
       <div class="panel-head">
         <h3>到期复习 <el-tag v-if="data.due_review_count" type="danger" size="small" round>{{ data.due_review_count }} 道</el-tag></h3>
-        <el-button v-if="!review.active" size="small" type="warning" plain :disabled="!data.due_review_count" @click="startReview">
+        <el-button v-if="!trayActive" size="small" type="warning" plain :disabled="!data.due_review_count" @click="startReview">
           开始复习
         </el-button>
       </div>
 
       <!-- 复习前：概览 -->
-      <template v-if="!review.active">
+      <template v-if="!trayActive">
         <div v-if="data.due_reviews.length" class="review-preview">
           <div v-for="r in data.due_reviews.slice(0, 4)" :key="r.review_id" class="review-prev-item">
             <el-tag size="small" :type="r.source_type === 'wrong' ? 'danger' : 'warning'" effect="plain">
@@ -204,71 +204,8 @@
         <el-empty v-else :image-size="52" description="今日没有到期复习，去刷题积累吧" />
       </template>
 
-      <!-- 复习中：卡片流 -->
-      <div v-else-if="review.current" class="review-card">
-        <div class="rc-head">
-          <span class="rc-progress">第 {{ review.doneCount + 1 }} / {{ review.doneCount + review.queue.length }} 张</span>
-          <el-tag size="small">{{ typeLabel(review.current.question?.type) }}</el-tag>
-          <el-tag size="small" :type="review.current.source_type === 'wrong' ? 'danger' : 'warning'" effect="plain">
-            {{ review.current.source_type === 'wrong' ? '错题重看' : '防遗忘' }}
-          </el-tag>
-        </div>
-        <div class="rc-content"><RichContent :content="review.current.question?.content || ''" /></div>
-
-        <!-- 答案未揭晓 -->
-        <template v-if="!review.result">
-          <div v-if="isChoiceType(review.current.question?.type)" class="rc-options">
-            <div v-for="(opt, i) in (review.current.question?.options || [])" :key="i"
-                 :class="['rc-option', { selected: isOptionSelected(i) }]" @click="selectOption(i)">
-              <span class="opt-label">{{ optionLabel(i) }}</span>
-              <span class="opt-text"><RichContent :content="String(opt ?? '')" /></span>
-            </div>
-          </div>
-          <div v-else-if="review.current.question?.type === 'true_false'" class="rc-options">
-            <div v-for="lab in ['A', 'B']" :key="lab" :class="['rc-option', { selected: review.answer === lab }]" @click="review.answer = lab">
-              <span class="opt-label">{{ lab }}</span><span class="opt-text">{{ lab === 'A' ? '正确' : '错误' }}</span>
-            </div>
-          </div>
-          <div v-else class="rc-text">
-            <el-input v-model="review.answer" type="textarea" :rows="3" placeholder="写下你的答案（主观题将进入自评）" />
-          </div>
-          <div class="rc-actions">
-            <el-button v-if="review.current.question?.type === 'essay'" @click="review.result = 'self'">回忆好了，开始自评</el-button>
-            <el-button v-else type="primary" :disabled="!review.answer.trim()" :loading="review.submitting" @click="submitReview()">提交答案</el-button>
-            <el-button text @click="quitReview">结束复习</el-button>
-          </div>
-        </template>
-
-        <!-- 自评模式（主观题） -->
-        <template v-else-if="review.result === 'self'">
-          <div class="rc-answer">请对照自己刚才的答案与记忆，诚实自评；提交后会揭晓参考答案与解析。</div>
-          <div class="rc-actions">
-            <el-button type="success" :loading="review.submitting" @click="submitReview(true)">记住了，答对了</el-button>
-            <el-button type="danger" plain :loading="review.submitting" @click="submitReview(false)">没答对</el-button>
-          </div>
-        </template>
-
-        <!-- 判分结果 -->
-        <template v-else>
-          <div class="rc-result" :class="review.result.is_correct ? 'ok' : 'no'">
-            <span class="rc-result-icon">{{ review.result.is_correct ? '✓' : '✗' }}</span>
-            <div>
-              <div v-if="!review.result.is_correct"><b>正确答案：</b><RichContent :content="String(review.result.correct_answer ?? '')" /></div>
-              <div v-if="review.result.analysis" class="rc-analysis"><b>解析：</b><RichContent :content="review.result.analysis || ''" /></div>
-              <div class="rc-next-plan">
-                {{ review.result.status === 'retired' ? '🎉 该题已退休，无需再复习'
-                   : `下次复习：${review.result.next_interval_days} 天后` }}
-              </div>
-            </div>
-          </div>
-          <div class="rc-actions">
-            <el-button type="primary" :disabled="!review.queue.length" @click="nextCard">
-              {{ review.queue.length ? '下一张 →' : '已完成今日复习 🎉' }}
-            </el-button>
-            <el-button text @click="quitReview">结束复习</el-button>
-          </div>
-        </template>
-      </div>
+      <!-- 复习中：卡片流（v7.53 抽成 ReviewTray 组件，与「我的知识点」页共用同一套取卡/判分/自评） -->
+      <ReviewTray ref="trayRef" @finished="load" @empty="onReviewEmpty" @active-change="v => trayActive = v" />
     </div>
 
     <!-- 薄弱点专项练习 -->
@@ -320,7 +257,7 @@ import { ref, reactive, computed, onMounted, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import request from '../utils/request'
-import RichContent from '../components/RichContent.vue'
+import ReviewTray from '../components/ReviewTray.vue'
 import LearningModuleNav from '../components/LearningModuleNav.vue'
 
 const router = useRouter()
@@ -534,18 +471,18 @@ function goPlan(t) {
 }
 
 // ── 间隔复习卡片流 ───────────────────────────────────────────
-const review = reactive({
-  active: false, queue: [], doneCount: 0, current: null,
-  answer: '', submitting: false, result: null,
-})
+// v7.53：卡片流本体已搬到 components/ReviewTray.vue（与「我的知识点」页共用），本页只留接线
+const trayRef = ref(null)
+// 卡片流占不占屏要由组件回传：自己另记一份的话，队列在组件内部走完时本页按钮会忘改回来
+const trayActive = ref(false)
 
 function clip(text, n = 46) {
   if (!text) return '（题目已删除）'
   return text.length > n ? text.slice(0, n) + '…' : text
 }
-// v4.6.1 枚举收敛：题型/选项题型单一来源 frontend/src/utils/enums.js
-import { typeLabel, hasOptions, difficultyLabel } from '../utils/enums'
-const isChoiceType = hasOptions
+// v4.6.1 枚举收敛：题型/难度中文名单一来源 frontend/src/utils/enums.js
+// （hasOptions 跟卡片流一起搬进了组件，本页不再直接用；typeLabel/difficultyLabel 仍在薄弱点列表用）
+import { typeLabel, difficultyLabel } from '../utils/enums'
 // 薄弱度分档着色：展示掌握度越低越红
 function masteryClass(m) {
   if (m == null) return 'lv-mid'
@@ -553,61 +490,15 @@ function masteryClass(m) {
   if (m < 70) return 'lv-mid'
   return 'lv-ok'
 }
-function optionLabel(i) { return String.fromCharCode(65 + i) }
-function isOptionSelected(i) {
-  return (review.answer || '').includes(optionLabel(i))
-}
-function selectOption(i) {
-  const label = optionLabel(i)
-  if (review.current.question?.type === 'single_choice') {
-    review.answer = label
-  } else {
-    const set = new Set((review.answer || '').split('').filter(Boolean))
-    set.has(label) ? set.delete(label) : set.add(label)
-    review.answer = Array.from(set).sort().join('')
-  }
-}
-
 async function startReview() {
-  try {
-    const res = await request.get('/api/learning/reviews/due')
-    review.queue = res.data.items || []
-    if (!review.queue.length) { ElMessage.info('到期复习已完成'); await load(); return }
-    review.active = true
-    review.doneCount = 0
-    nextCard()
-  } catch (e) { /* ignore */ }
+  // 取卡/答题/下一张都在组件里；拿不到队列就回到概览态并重拉计数，
+  // 不让页面上还顶着已经消化完的「N 道」旧数字
+  const ok = await trayRef.value?.start(null)
+  if (!ok) await load()
 }
 
-function nextCard() {
-  review.current = review.queue.shift() || null
-  review.answer = ''
-  review.result = null
-  if (!review.current) {
-    ElMessage.success('复习队列已完成！')
-    quitReview()
-  }
-}
-
-async function submitReview(selfCorrect) {
-  if (!review.current) return
-  review.submitting = true
-  try {
-    const payload = { review_id: review.current.review_id, student_answer: review.answer.trim() }
-    if (selfCorrect !== undefined) payload.self_correct = selfCorrect
-    const res = await request.post('/api/learning/reviews/answer', payload)
-    review.doneCount += 1
-    review.result = res.data
-  } catch (e) { /* ignore */ }
-  review.submitting = false
-}
-
-async function quitReview() {
-  review.active = false
-  review.current = null
-  review.queue = []
-  review.result = null
-  await load()
+function onReviewEmpty() {
+  ElMessage.info('到期复习已完成')
 }
 
 // ── v7.43 方案 A2：学习资产带 ──
@@ -737,32 +628,11 @@ const matKindLabel = (m) => m.kind_name || m.kind
 .cta-title { font-size: 15px; font-weight: 600; color: var(--text-primary); }
 .cta-sub { font-size: 12px; color: var(--text-muted); }
 
-/* 复习 */
+/* 复习（v7.53：卡片流样式已随组件搬到 ReviewTray.vue，这里只留概览） */
 .review-preview { display: flex; flex-direction: column; gap: 8px; }
 .review-prev-item { display: flex; align-items: center; gap: 10px; font-size: 13px; color: var(--text-primary); }
 .review-prev-text { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-muted); }
 .review-prev-more { margin: 4px 0 0; font-size: 12px; color: var(--text-muted); }
-
-.review-card { max-width: 640px; }
-.rc-head { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; }
-.rc-progress { font-size: 13px; color: var(--text-muted); }
-.rc-content { font-size: 15px; line-height: 1.7; color: var(--text-primary); margin-bottom: 16px; white-space: pre-wrap; }
-.rc-options { display: flex; flex-direction: column; gap: 8px; }
-.rc-option {
-  display: flex; gap: 10px; padding: 10px 14px; border: 1px solid var(--border-color);
-  border-radius: 9px; cursor: pointer; transition: all 0.2s; font-size: 14px;
-}
-.rc-option:hover { border-color: var(--primary-color, #6366f1); }
-.rc-option.selected { background: var(--primary-bg, rgba(99, 102, 241, 0.08)); border-color: var(--primary-color, #6366f1); }
-.opt-label { font-weight: 600; color: var(--text-muted); }
-.rc-actions { display: flex; gap: 10px; margin-top: 16px; }
-.rc-answer { font-size: 14px; line-height: 1.7; color: var(--text-primary); background: var(--bg-tertiary); border-radius: 9px; padding: 12px 14px; }
-.rc-analysis { font-size: 13px; color: var(--text-muted); margin-top: 6px; }
-.rc-result { display: flex; gap: 12px; padding: 12px 14px; border-radius: 9px; font-size: 14px; line-height: 1.6; }
-.rc-result.ok { background: rgba(16, 185, 129, 0.1); color: #10b981; }
-.rc-result.no { background: rgba(239, 68, 68, 0.08); color: var(--text-primary); }
-.rc-result-icon { font-size: 20px; font-weight: 700; }
-.rc-next-plan { font-size: 12px; color: var(--text-muted); margin-top: 4px; }
 
 /* 薄弱点推荐 */
 .weak-list { display: flex; flex-direction: column; gap: 6px; }

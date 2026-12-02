@@ -4706,10 +4706,22 @@ def api_reviews_due():
     if not user:
         return jsonify({'message': '未登录'}), 401
     now = utcnow()
-    items = ReviewItem.query.filter_by(user_id=user.id, status='pending') \
-        .filter(ReviewItem.due_at <= now).order_by(ReviewItem.due_at.asc()).limit(20).all()
+    base = ReviewItem.query.filter_by(user_id=user.id, status='pending') \
+        .filter(ReviewItem.due_at <= now)
+    # v7.53：知识点页的「⚠ 需温习」要只温习这一节到期的题。复习卡是按**题目**存的
+    # （`_question_min_dict` 不下发 kp），故经 KP↔题目关联表反查题目集合再过滤；
+    # total 必须与 items 同口径，否则页面会报「还有 N 题」却一道列不出来。
+    # 不带该参数时 base 与原实现等价（total 仍等于 eng.due_review_count 的同源计数）。
+    kp_id = request.args.get('knowledge_point_id', type=int)
+    if kp_id:
+        qids = [row[0] for row in db.session.query(question_knowledge_point.c.question_id)
+                .filter(question_knowledge_point.c.knowledge_point_id == kp_id).all()]
+        if not qids:
+            return jsonify({'total': 0, 'items': [], 'knowledge_point_id': kp_id})
+        base = base.filter(ReviewItem.question_id.in_(qids))
+    items = base.order_by(ReviewItem.due_at.asc()).limit(20).all()
     return jsonify({
-        'total': eng.due_review_count(user.id, now),
+        'total': base.count(),
         'items': [{
             'review_id': r.id,
             'question': _question_min_dict(r.question) if r.question else None,
@@ -8004,7 +8016,21 @@ def api_material_generate():
         kind = ai_decide_material_kind(db.session, prompt)
     content, degraded = ai_generate_material(db.session, prompt, kind, subject, difficulty)
 
-    kp = KnowledgePoint.query.filter(func.lower(KnowledgePoint.name) == prompt.lower()).first()
+    # v7.53：知识点卡片就地生成时显式带 kp，不再靠「名字全等」猜归属——KnowledgePoint 的
+    # 唯一约束是 (chapter_id, name)（models.py L514），同名 KP 可以跨章节存在，旧写法的
+    # .first() 会任选一个（把资料挂到别人那节上去）；KP 改过名或 prompt 与名字差一个空格时
+    # 则静默不绑定，资料进了库却在知识点卡片「关联文档」里永远看不见。带 id 时以 id 为准，
+    # 仅当 id 无效（不存在/已软删）才回落按名匹配，保持旧调用方（资料库手动生成）行为不变。
+    kp_id = data.get('knowledge_point_id')
+    try:
+        kp_id = int(kp_id) if kp_id not in (None, '') else None
+    except (TypeError, ValueError):
+        kp_id = None      # 前端传了字符串/脏值也不能让整次生成 500
+    kp = db.session.get(KnowledgePoint, kp_id) if kp_id else None
+    if kp is not None and kp.status != 'active':
+        kp = None
+    if kp is None:
+        kp = KnowledgePoint.query.filter(func.lower(KnowledgePoint.name) == prompt.lower()).first()
     m = StudyMaterial(user_id=user.id,
                       folder_id=data.get('folder_id') or None,
                       kind=kind, title=prompt[:200], content=content[:30000],

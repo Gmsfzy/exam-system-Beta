@@ -574,6 +574,9 @@ const iconMap = {
 // 学习计划移到「学习动态」组；AI 主题规划（/learning/dashboard）不再单列一级入口，改由学习规划仓页内按钮进入。
 // v7.49 知识库：知识图谱（/learning/graph）结合进「我的知识点」第三视图，我的知识点（含图谱）并入「学习动态」，知识库组仅留资料库。
 // v7.52 成果组收敛为三项：我的证书 + 证书广场 合并为「证书中心」（页内 ?tab=square 分区切换）。
+// v7.53 本组改名「资料空间」（用户指定）：v7.49 图谱与知识点挪走后就剩「资料库」一个独子，
+// 原 label「知识库」还容易被读成同名的「我的知识库」页（该页在「学习动态」组里叫「我的知识点」）。
+// 只改用户可见 label，key/path 一律不动——key 是手风琴展开态的标识，改了会让收起状态错乱。
 const learningGroups = [
   {
     key: 'plan', label: '学习规划', icon: iconMap.Compass,
@@ -592,7 +595,7 @@ const learningGroups = [
     ]
   },
   {
-    key: 'knowledge', label: '知识库', icon: iconMap.Collection,
+    key: 'knowledge', label: '资料空间', icon: iconMap.Collection,
     children: [
       { path: '/learning/materials', label: '资料库' },
     ]
