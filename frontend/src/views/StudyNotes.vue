@@ -465,7 +465,7 @@
 //
 // 数据仍然完全走原有笔记接口：属性/别名存在正文 YAML frontmatter 里，不新增表。
 import { ref, reactive, computed, onMounted, onBeforeUnmount, nextTick, watch } from 'vue'
-import { useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   Search, Plus, Top, MagicStick, Share, ArrowDown, Star, StarFilled, Link,
@@ -479,6 +479,7 @@ import MdView from '../components/MdView.vue'
 import MdField from '../components/MdField.vue'
 
 const router = useRouter()
+const route = useRoute()   // v7.54 全域检索带 ?q= 进来
 
 // ── 列表与索引 ─────────────────────────────────────────────
 const notes = ref([])          // 当前筛选结果（左栏列表）
@@ -1615,6 +1616,10 @@ function onGlobalKey(e) {
 onMounted(async () => {
   window.addEventListener('keydown', onGlobalKey)
   window.addEventListener('mousemove', onMouseMove)
+  // v7.54：资料库页的「全域检索」跳过来要停在同一个词上，否则搜索结果点进去
+  // 变成整份笔记列表。必须先灌搜索框再 load（顺序反过来会闪回全部）
+  const q = String(route.query.q || '').trim()
+  if (q) searchKey.value = q
   await Promise.all([load(), loadTagTree()])
   await refreshIndex()
   // v7.35 续接上次：优先恢复上次打开的笔记，找不到再退回首篇

@@ -1911,10 +1911,24 @@ def api_kp_questions(kp_id):
     return jsonify([_question_min_dict(q) for q in kp.questions])
 
 
+# 单次可挂题上限：与下游练习会话的取题上限（practice/start 的 50）对齐，
+# 挂再多也用不上，只会让卡片列表与节点小测抽题变慢
+_KP_BIND_LIMIT = 50
+
+
 @api_learning_bp.route('/learning/knowledge-points/<int:kp_id>/questions', methods=['POST'])
 @limiter.limit(RateLimitConfig.DATA_WRITE)
 def api_kp_bind_questions(kp_id):
-    """绑定题目到知识点（全量同步：question_ids 为最终关联集合）"""
+    """绑定题目到知识点（全量同步：question_ids 为最终关联集合）。
+
+    v7.54 接线说明：这个端点写了好几个版本，但**全站没有任何页面调用过它**（前端只有
+    两处读、零处写），于是 question_knowledge_point 在真实库里一直是 0 行（实测
+    KP=25 / Question=23 / 关联=0），而按知识点练题、节点小测、错题计数、做题后写
+    掌握度全都从这张表取题——不是缺后端，是后端与前端中间断了。本版在「我的知识点」
+    卡片上补上挂题面板接回它，并顺便加 50 道上限（旧版不截断，一次能挂进整个题库，
+    而下游练习会话最多只取 50 道，挂多了只会让卡片列表和节点小测抽题变慢）。
+    写门保持与同组 KP  PUT/DELETE 一致（全民共建、登录可写），不在本版改口径。
+    """
     user, err = _require_login()
     if err:
         return err
@@ -1927,6 +1941,7 @@ def api_kp_bind_questions(kp_id):
     qids = data.get('question_ids') or []
     if not isinstance(qids, list):
         return jsonify({'message': 'question_ids 须为数组'}), 400
+    qids = qids[:_KP_BIND_LIMIT]
 
     questions = Question.query.filter(Question.id.in_(qids)).all() if qids else []
     kp.questions = questions
@@ -5042,6 +5057,13 @@ def api_my_knowledge():
     # v7.43 方案 A6：反链「该 KP 属于哪些学习路径」，一次 IN join 批量（A7 的 _kp_path_map 同源）
     paths_map = _kp_path_map(kp_ids)
 
+    # v7.54 该知识点名下挂了几道题：决定前端「练 5 题」是真能点还是该换成「挂题」。
+    # 一次 GROUP BY 取齐，不逐 KP 查（旧口径在这栽过 N+1，见 L5051 的批量写法）
+    qcnt = dict(db.session.query(question_knowledge_point.c.knowledge_point_id,
+                                 db.func.count(question_knowledge_point.c.question_id))
+                .filter(question_knowledge_point.c.knowledge_point_id.in_(kp_ids))
+                .group_by(question_knowledge_point.c.knowledge_point_id).all())
+
     now = utcnow()
     # 未掌握错题总数（按题目→KP 映射累加，仅作风险参考）
     wrong_qids = [w.question_id for w in WrongAnswerRecord.query.filter_by(
@@ -5085,6 +5107,7 @@ def api_my_knowledge():
             'materials': mat_map.get(kp.id, [])[:_KNOWLEDGE_MATERIAL_LIMIT],
             'material_count': len(mat_map.get(kp.id, [])),
             'wrong_count': wrong_kp_count.get(kp.id, 0),
+            'question_count': qcnt.get(kp.id, 0),   # v7.54：0 道题的知识点练不了，前端据此换文案
             'in_paths': paths_map.get(kp.id, []),   # v7.43 A6：路径反链
             'last_verified_at': iso_local(m.last_verified_at) if m else None,
         })
@@ -8077,10 +8100,20 @@ def api_material_list():
     fav_only = request.args.get('favorite') == '1'
 
     if fav_only:
+        # v7.54 修一个真缺陷：收藏栏此前只认 favorite=1，把顶部搜索框的 q 与形态
+        # 分栏的 kind 直接丢弃（前端 MaterialLibrary.vue 是拿同一套 params 发的，
+        # L309/316），所以在收藏栏搜关键词列表纹丝不动。folder_id / knowledge_point_id
+        # 两项仍不吃：收藏的是别人的资料，其文件夹与知识点归属不属于「我的」口径。
         items = (MaterialFavorite.query.filter_by(user_id=user.id)
                  .order_by(MaterialFavorite.id.desc()).all())
         mats = [f.material for f in items
                 if f.material and (f.material.status == 'active' or f.material.user_id == user.id)]
+        if q:
+            # Python 侧比而不是拼 LIKE：搜索词里允许出现 % 与 _，LIKE 会把它们当通配
+            # 符用（与 api_note_list 的 tag_deep 同一处理，L6969-6974）
+            mats = [m for m in mats if q in (m.title or '') or q in (m.content or '')]
+        if kind in _MATERIAL_KINDS:
+            mats = [m for m in mats if m.kind == kind]
     else:
         query = StudyMaterial.query.filter(StudyMaterial.user_id == user.id,\
                                            StudyMaterial.status == 'active')
@@ -8240,6 +8273,24 @@ def api_material_update(mid):
     return jsonify({'message': '已保存', 'material': _material_to_dict(m)})
 
 
+def _detach_material_refs(m):
+    """断开指着这份资料的外链：收藏、举报、批量生成作业。
+
+    三条都逐条取 ORM 对象再删/改，不用 `Query.delete()`：实时镜像只认 session 的
+    new/dirty/deleted（`utils/sqlite_mirror.py` L280），bulk 写不进捕获，拷走的
+    SQLite 里会留下一批指向空号的收藏与举报行（隐患 #24 同形状）。旧单条删除里
+    收藏/举报正是走的 bulk，只有 v7.9 补的 MaterialGenJob 改成了 ORM——本版把三条
+    收进一个函数，单条与批量共用，免得两份口径各自漂。
+    """
+    from database.models import MaterialGenJob
+    for fav in MaterialFavorite.query.filter_by(material_id=m.id).all():
+        db.session.delete(fav)
+    for rep in MaterialReport.query.filter_by(material_id=m.id).all():
+        db.session.delete(rep)
+    for job in MaterialGenJob.query.filter_by(material_id=m.id).all():
+        job.material_id = None
+
+
 @api_learning_bp.route('/learning/materials/<int:mid>', methods=['DELETE'])
 @limiter.limit(RateLimitConfig.DATA_WRITE)
 def api_material_delete(mid):
@@ -8250,18 +8301,84 @@ def api_material_delete(mid):
     m, err = _get_own_material(user, mid)
     if err:
         return err
-    MaterialFavorite.query.filter_by(material_id=m.id).delete(synchronize_session=False)
-    MaterialReport.query.filter_by(material_id=m.id).delete(synchronize_session=False)
     # v7.9 批量队列的 material_gen_job.material_id 反向指着本行：不清空则 PG 直接
     # ForeignKeyViolation（删一份批量生成的教案就 500）。SQLite 不强制外键，测试门里
-    # 一直看不见——与隐患 #23 同形状。这里逐条改 ORM 对象而非 Query.update()，
-    # 因为 bulk 写进不了实时镜像（#24），会让拷走的 SQLite 里留下一批指向空号的作业行。
-    from database.models import MaterialGenJob
-    for job in MaterialGenJob.query.filter_by(material_id=m.id).all():
-        job.material_id = None
+    # 一直看不见——与隐患 #23 同形状。
+    _detach_material_refs(m)
     db.session.delete(m)
     db.session.commit()
     return jsonify({'message': '已删除'})
+
+
+# 一次批量最多处理多少份：与 `api_practice_start` 的 question_ids 上限同形（防一次
+# 勾住整库把事务撑大），超出部分直接截断并在响应里回报
+_MATERIAL_BATCH_LIMIT = 50
+
+
+@api_learning_bp.route('/learning/materials/batch', methods=['POST'])
+@limiter.limit(RateLimitConfig.DATA_WRITE)
+def api_material_admin_batch():
+    """批量管理本人资料：删除 / 移到文件夹 / 公开或取消公开（v7.54）。
+
+    函数名不叫 `api_material_batch`：那个 endpoint 名已被 L2275 的「计划批量生成资料」
+    占用，重名会在 import 期直接 `AssertionError: View function mapping is overwriting
+    an existing endpoint function`（实测撞过，app 连起都起不来）。
+
+    为什么要单独一个端点而不是前端循环发单条请求：`api_material_delete` /
+    `api_material_update` 都挂 `DATA_WRITE = 20 per minute`，勾 30 份逐条发必然
+    撞 429，用户只看到「请求过多」而列表已经改了一半。这里一次事务办完，
+    不可逆的删除与可重做的改档共用一份「只认本人」的口径。
+    """
+    user = verify_token()
+    if not user:
+        return jsonify({'message': '未登录'}), 401
+    data = request.get_json(silent=True) or {}
+    action = (data.get('action') or '').strip()
+    if action not in ('delete', 'move', 'public'):
+        return jsonify({'message': 'action 须为 delete / move / public'}), 400
+    ids = []
+    for i in (data.get('ids') or [])[:_MATERIAL_BATCH_LIMIT]:
+        try:
+            i = int(i)
+        except (TypeError, ValueError):
+            continue
+        if i not in ids:
+            ids.append(i)
+    if not ids:
+        return jsonify({'message': '请先选择要操作的资料'}), 400
+
+    folder_id = None
+    if action == 'move':
+        raw_fid = data.get('folder_id')
+        try:
+            folder_id = int(raw_fid) if raw_fid else None
+        except (TypeError, ValueError):
+            return jsonify({'message': '文件夹 id 须为整数或留空'}), 400
+        if folder_id:
+            folder = db.session.get(StudyFolder, folder_id)
+            if not folder or folder.user_id != user.id:
+                return jsonify({'message': '文件夹不存在'}), 400
+
+    done, skipped = [], []
+    for mid in ids:
+        m = db.session.get(StudyMaterial, mid)
+        # 不是自己的、或已经不在的：记进 skipped 回报，不能静默吞也不能顺手改
+        # 别人的资料（越权写在 v7.32 上传隔离那轮定过口径）
+        if not m or m.user_id != user.id:
+            skipped.append(mid)
+            continue
+        if action == 'delete':
+            _detach_material_refs(m)
+            db.session.delete(m)
+        elif action == 'move':
+            m.folder_id = folder_id
+        else:
+            m.is_public = bool(data.get('is_public'))
+        done.append(mid)
+    db.session.commit()
+    label = {'delete': '已删除', 'move': '已移动', 'public': '已更新公开状态'}[action]
+    return jsonify({'message': f'{label} {len(done)} 份', 'done': done,
+                    'skipped': skipped, 'total': len(ids)})
 
 
 @api_learning_bp.route('/learning/materials/<int:mid>/favorite', methods=['POST'])

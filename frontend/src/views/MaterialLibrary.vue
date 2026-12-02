@@ -8,18 +8,40 @@
         </el-tag>
         <el-input v-model="filters.q" placeholder="搜索标题/内容" clearable style="width: 200px"
                   @keyup.enter="loadMaterials" @clear="loadMaterials" />
+        <!-- v7.54 汇总检索：本页只搜「我的资料」，想找一篇写过的笔记得人先想起它不在这里 -->
+        <el-button size="small" @click="openSearch">🔍 全域检索</el-button>
         <el-select v-model="filters.kind" placeholder="全部类型" clearable style="width: 150px" @change="loadMaterials">
           <el-option v-for="o in kindOptions" :key="o.kind" :value="o.kind" :label="o.name" />
         </el-select>
+        <!-- v7.53：从「我的知识点」带 ?kp= 进来要看得见是被谁筛的，否则空页会被读成整个库被清了 -->
+        <el-tag v-if="filters.kp" size="small" type="warning" effect="plain" closable
+                @close="clearKpFilter()">🎯 知识点：{{ kpFilterName || '#' + filters.kp }}</el-tag>
         <!-- v7.44 公开资料栏才有排序（沿用原学习广场的热度口径：浏览 + 收藏×5）-->
         <el-radio-group v-if="nav === 'public'" v-model="publicSort" size="small" @change="loadMaterials">
           <el-radio-button value="latest">最新</el-radio-button>
           <el-radio-button value="hot">最热</el-radio-button>
         </el-radio-group>
+        <el-button v-if="canBatch" :type="batchMode ? 'warning' : 'default'" plain @click="toggleBatch">{{ batchMode ? '退出批量' : '批量管理' }}</el-button>
         <el-button @click="openFolderCreate">新建文件夹</el-button>
         <el-button @click="openEdit(null)">新建资料</el-button>
         <el-button type="primary" @click="genVisible = true">AI 生成</el-button>
       </div>
+    </div>
+
+    <!-- v7.54 批量工具条：只在批量态且有勾选时出现，删除这种不可逆动作靠 popconfirm 二次确认 -->
+    <div v-if="batchMode && selected.length" class="batch-bar">
+      <span class="batch-count">已选 {{ selected.length }} 份</span>
+      <el-select v-model="batchFolder" size="small" placeholder="移到文件夹" style="width: 170px" clearable>
+        <el-option label="未归类（移出文件夹）" :value="0" />
+        <el-option v-for="f in folders" :key="f.id" :label="`移到「${f.name}」`" :value="f.id" />
+      </el-select>
+      <el-button size="small" :disabled="batchFolder === null || batchFolder === ''" :loading="batching" @click="batchMove">移动</el-button>
+      <el-button size="small" :loading="batching" @click="batchPublic(true)">设为公开</el-button>
+      <el-button size="small" :loading="batching" @click="batchPublic(false)">取消公开</el-button>
+      <el-popconfirm title="删除选中的资料？收藏与作业引用一并清理，不可恢复" width="260" @confirm="batchDelete">
+        <template #reference><el-button size="small" type="danger" :loading="batching">删除</el-button></template>
+      </el-popconfirm>
+      <el-button size="small" text @click="selected = []">清空选择</el-button>
     </div>
 
     <div class="mat-body">
@@ -70,6 +92,10 @@
           <el-button v-if="nav === 'public'" @click="setNav('all')">回我的资料</el-button>
         </el-empty>
         <div v-for="m in materials" :key="m.id" class="mat-card" v-loading="loading">
+          <!-- 批量勾选只在「我的资料」视图出现：收藏栏与公开栏的删除/改档都不属于本人口径 -->
+          <el-checkbox v-if="batchMode && canBatch" class="mat-check"
+                       :model-value="selected.includes(m.id)" @click.stop
+                       @change="v => toggleSel(m.id, v)" />
           <div class="mat-main" @click="openView(m)">
             <div class="mat-title">
               {{ m.title }}
@@ -122,6 +148,28 @@
         </div>
       </div>
     </div>
+
+    <!-- v7.54 全域检索：一个关键词同时问资料 / 笔记 / 心得 / 论文 / 知识点，
+         五路并行各取前 8 条，任一路挂掉不影响其余（否则一个慢接口把整屏拖白）-->
+    <el-dialog v-model="searchVisible" :title="`全域检索：${searchKw}`" width="660px">
+      <div v-loading="searching" class="gs-body">
+        <div v-for="g in searchGroups" :key="g.key" class="gs-group">
+          <div class="gs-head">
+            <span class="gs-title">{{ g.icon }} {{ g.label }}</span>
+            <span class="gs-count">{{ g.items.length ? `匹配 ${g.total} 条` : '无匹配' }}</span>
+            <a v-if="g.path" class="gs-more" @click="goGroup(g)">到{{ g.label }}里看全部 →</a>
+          </div>
+          <ul v-if="g.items.length" class="gs-list">
+            <li v-for="it in g.items" :key="it.id" @click="goItem(g, it)">
+              <span class="gs-name">{{ it.title }}</span>
+              <span class="gs-sub">{{ it.sub }}</span>
+            </li>
+          </ul>
+        </div>
+        <el-empty v-if="!searching && !searchHit" :image-size="60"
+                  description="资料、笔记、心得、论文、知识点里都没有这个词，换个说法试试" />
+      </div>
+    </el-dialog>
 
     <!-- 举报对话框（v7.44 从已下线的学习广场迁入；教师处理在「AI 治理」面板）-->
     <el-dialog v-model="reportVisible" title="举报资料" width="420px">
@@ -243,7 +291,7 @@
 </template>
 
 <script setup>
-import { ref, reactive, computed, onMounted, onBeforeUnmount } from 'vue'
+import { ref, reactive, computed, onMounted, onBeforeUnmount, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import request from '../utils/request'
@@ -274,7 +322,11 @@ const kindGroups = ref([])
 const quota = ref(null)
 const nav = ref('all')
 const publicSort = ref('latest')   // v7.44 公开资料栏排序（最新 / 最热）
-const filters = reactive({ q: '', kind: '', folder_id: null })
+// v7.53：kp = 只看这份资料属于哪个知识点（后端 api_material_list L8050 早已支持
+// knowledge_point_id，以前前端只读 ?material，从知识点页跳过来会落到整库）；
+// kpFilterName 只给人看，不进请求参数
+const filters = reactive({ q: '', kind: '', folder_id: null, kp: null })
+const kpFilterName = ref('')
 
 const kindOptions = computed(() => kindGroups.value.length
   ? kindGroups.value.map(g => ({ kind: g.kind, name: g.name }))
@@ -288,6 +340,8 @@ const currentKindName = computed(() => filters.kind ? kindName(filters.kind) : '
 const emptyText = computed(() => {
   if (nav.value === 'fav') return '还没有收藏：在「公开资料」栏收藏他人资料后会出现在这里'
   if (nav.value === 'public') return '还没有人公开资料：在自己的资料卡片上点「公开」就会出现在这一栏'
+  // v7.53：带 ?kp= 进来时“空”只意味着这个知识点没沉淀过资料，不能说成整库空
+  if (filters.kp) return '该知识点下还没有关联资料'
   if (filters.kind) return `「${currentKindName.value}」还没有资料，可在学习计划页选该类型生成，或新建一份手写资料`
   if (filters.q) return '没有匹配的资料，换个关键词试试'
   if (nav.value === 'folder') return '这个文件夹里还没有资料'
@@ -306,6 +360,7 @@ async function loadMaterials() {
     }
     if (nav.value === 'fav') params.favorite = 1
     if (nav.value === 'folder') params.folder_id = filters.folder_id
+    if (filters.kp) params.knowledge_point_id = filters.kp
     const { data } = await request.get('/api/learning/materials', { params })
     materials.value = data.items || []
     if (data.kind_groups) kindGroups.value = data.kind_groups   // 分栏计数不随筛选变
@@ -331,8 +386,168 @@ function setNav(n, fid) {
   filters.folder_id = n === 'folder' ? fid : null
   // 三个入口互斥：选文件夹/收藏时清掉类型分栏，否则右侧空列表看不出是被谁筛空的
   filters.kind = ''
+  // v7.53 同上：「按知识点」只对我的资料有意义——收藏栏走 MaterialFavorite、
+  // 公开栏走 /explore，两者都不吃 knowledge_point_id，留着筛子只会让列表与筛子说法不一
+  clearKpFilter(false)
   loadMaterials()
 }
+
+// 清掉知识点筛子（reload=false 给 setNav 用，它自己会 load）
+function clearKpFilter(reload = true) {
+  if (!filters.kp) return
+  filters.kp = null
+  kpFilterName.value = ''
+  const q = { ...route.query }
+  delete q.kp
+  delete q.kp_name
+  router.replace({ query: q })   // 地址栏要跟着清，否则刷新又筛回来了
+  if (reload) loadMaterials()
+}
+
+// ── v7.54 全域检索（零新端点：五个 GET 都是现成接口，只把 q 传下去）──
+const GS_LIMIT = 8
+const searchVisible = ref(false)
+const searchKw = ref('')
+const searching = ref(false)
+const searchRes = reactive({ mats: [], notes: [], insights: [], papers: [], kps: [],
+                             totals: { mats: 0, notes: 0, insights: 0, papers: 0, kps: 0 } })
+
+function openSearch() {
+  const kw = (filters.q || '').trim()
+  if (!kw) { ElMessage.warning('先在搜索框里输入关键词'); return }
+  searchKw.value = kw
+  searchVisible.value = true
+  runSearch()
+}
+
+async function runSearch() {
+  const kw = searchKw.value
+  searching.value = true
+  searchRes.mats = []; searchRes.notes = []; searchRes.insights = []
+  searchRes.papers = []; searchRes.kps = []
+  searchRes.totals = { mats: 0, notes: 0, insights: 0, papers: 0, kps: 0 }
+  // 逐路 catch：一路挂掉不能把其余四路一起吞掉（拦截器已弹胶囊，这里只要不白屏）
+  const safe = (p) => p.catch(() => null)
+  const [rMat, rNote, rIns, rPap, rKp] = await Promise.all([
+    safe(request.get('/api/learning/materials', { params: { q: kw } })),
+    safe(request.get('/api/learning/notes', { params: { q: kw } })),
+    safe(request.get('/api/learning/insights', { params: { q: kw, kind: 'insight', size: GS_LIMIT } })),
+    safe(request.get('/api/learning/insights', { params: { q: kw, kind: 'paper', size: GS_LIMIT } })),
+    safe(request.get('/api/learning/my-knowledge')),
+  ])
+  if (rMat) {
+    searchRes.totals.mats = rMat.data.total || 0
+    searchRes.mats = (rMat.data.items || []).slice(0, GS_LIMIT).map(m => ({
+      id: m.id, title: m.title, raw: m,
+      sub: `${m.kind_name || m.kind} · ${(m.updated_at || '').slice(0, 10)}`,
+    }))
+  }
+  if (rNote) {
+    searchRes.totals.notes = rNote.data.total || 0
+    searchRes.notes = (rNote.data.items || []).slice(0, GS_LIMIT).map(n => ({
+      id: n.id, title: n.title,
+      sub: (n.tags || []).length ? n.tags.join(' / ') : (n.category || '笔记'),
+    }))
+  }
+  const mapIns = (list) => (list || []).map(i => ({
+    id: i.id, title: i.title,
+    sub: `${i.kind_label || ''} ${i.period_label || ''}`.trim() || '成果',
+  }))
+  if (rIns) { searchRes.totals.insights = rIns.data.total || 0; searchRes.insights = mapIns(rIns.data.items) }
+  if (rPap) { searchRes.totals.papers = rPap.data.total || 0; searchRes.papers = mapIns(rPap.data.items) }
+  if (rKp) {
+    // 知识点没有服务端 q 参数（api_my_knowledge 整棵树本就下发），前端按名筛
+    const out = []
+    for (const m of rKp.data.majors || []) {
+      for (const c of m.courses || []) {
+        for (const h of c.chapters || []) {
+          for (const k of h.knowledge_points || []) {
+            if (!String(k.name || '').includes(kw)) continue
+            out.push({
+              id: k.knowledge_point_id, title: k.name,
+              sub: `${h.name} · ${k.level_status === 'untouched' ? '未触达' : `掌握度 ${Math.round(k.mastery_shown)}%`}`,
+            })
+          }
+        }
+      }
+    }
+    searchRes.totals.kps = out.length
+    searchRes.kps = out.slice(0, GS_LIMIT)
+  }
+  searching.value = false
+}
+
+const searchGroups = computed(() => [
+  { key: 'mats', label: '资料', icon: '📄', path: null, items: searchRes.mats, total: searchRes.totals.mats },
+  { key: 'notes', label: '笔记', icon: '📝', path: '/learning/notes', items: searchRes.notes, total: searchRes.totals.notes },
+  { key: 'insights', label: '学习心得', icon: '💡', path: '/learning/insights', items: searchRes.insights, total: searchRes.totals.insights },
+  { key: 'papers', label: '学术论文', icon: '🎓', path: '/learning/papers', items: searchRes.papers, total: searchRes.totals.papers },
+  { key: 'kps', label: '知识点', icon: '🎯', path: '/learning/my-knowledge', items: searchRes.kps, total: searchRes.totals.kps },
+])
+const searchHit = computed(() => searchGroups.value.reduce((s, g) => s + g.items.length, 0))
+
+function goGroup(g) {
+  if (!g.path) return
+  searchVisible.value = false
+  // 带同一个词跳过去筛选（笔记/心得页本版开始吃 ?q=，否则跳过去是全部列表）
+  router.push({ path: g.path, query: { q: searchKw.value } })
+}
+
+function goItem(g, it) {
+  searchVisible.value = false
+  if (g.key === 'mats') return openView(it.raw)          // 资料就在本栏，直接开详情
+  if (g.key === 'kps') return router.push(`/learning/my-knowledge?kp=${it.id}`)  // v7.43 现成深链
+  goGroup(g)   // 笔记/心得/论文无单条深链，只能带着词跳到该页筛选态
+}
+
+// ── v7.54 批量管理（走新端点 POST /learning/materials/batch）──
+// 收藏栏与公开栏不给批量：那里的行是别人的资料，batch 端点只认本人，
+// 真按下去只会得出一排 skipped，不如不出现这个入口
+const canBatch = computed(() => nav.value !== 'public' && nav.value !== 'fav')
+const batchMode = ref(false)
+const selected = ref([])
+const batchFolder = ref(null)
+const batching = ref(false)
+
+// 切栏/切文件夹/换类型后列表就换了内容，留着旧勾选会误伤看不见的行
+watch([nav, () => filters.folder_id, () => filters.kind], () => { selected.value = [] })
+
+function toggleBatch() {
+  batchMode.value = !batchMode.value
+  if (!batchMode.value) selected.value = []
+}
+
+function toggleSel(id, on) {
+  const i = selected.value.indexOf(id)
+  if (on && i < 0) selected.value.push(id)
+  if (!on && i >= 0) selected.value.splice(i, 1)
+}
+
+async function postBatch(payload) {
+  if (!selected.value.length) { ElMessage.warning('先勾选要操作的资料'); return }
+  batching.value = true
+  try {
+    const { data } = await request.post('/api/learning/materials/batch', payload)
+    const skipped = (data.skipped || []).length
+    if (skipped) ElMessage.warning(`${data.message}，另有 ${skipped} 份不属于你或已不存在`)
+    else ElMessage.success(data.message)
+    selected.value = []
+    await loadMaterials()
+    loadFolders()   // 移动之后左侧文件夹计数必须跟着变，否则数字与画面不一致
+    if (!materials.value.length) batchMode.value = false
+  } catch (e) { /* 拦截器已提示 */ } finally {
+    batching.value = false
+  }
+}
+
+function batchMove() {
+  // 0 = 显式选「未归类」，要传 null 给后端；clearable 清空则给 ''（不该当动作）
+  if (batchFolder.value === null || batchFolder.value === '') return
+  postBatch({ action: 'move', ids: selected.value, folder_id: batchFolder.value || null })
+}
+
+function batchPublic(v) { return postBatch({ action: 'public', ids: selected.value, is_public: v }) }
+function batchDelete() { return postBatch({ action: 'delete', ids: selected.value }) }
 
 // 按类型归档（需求 i）：点「教案」只看教案，再点一次取消回到全部
 function setKind(k) {
@@ -529,6 +744,12 @@ async function doGenerate() {
     const { data } = await request.post('/api/learning/materials/generate', {
       prompt: genForm.prompt, kind: genForm.kind, subject: genForm.subject,
       difficulty: genForm.difficulty, folder_id: genForm.folder_id
+    }, {
+      // v7.53：原本这条调用没单独设超时，吃 request.js 默认的 30s，而后端
+      // ai_generate_material 按 AI_DOC_TIMEOUT=180s 等模型（services.py L716-722 的注释就写着
+      // “这类产出动辄几千字”）——超 30s 的文档在浏览器这侧必被中断，而后端会继续跑完
+      // 并写库：用户看到一条错，刷一下资料却已在库里。按后端上限放宽到 200s（留网络余量）
+      timeout: 200 * 1000
     })
     genVisible.value = false
     if (data.source === 'rule') ElMessage.warning('AI 服务暂不可用，已生成规则化框架大纲')
@@ -542,14 +763,29 @@ async function doGenerate() {
   } finally { generating.value = false }
 }
 
-onMounted(() => { loadMaterials(); loadFolders(); loadQuota(); openFromQuery() })
-
 // 通知直达：/learning/materials?material=<id> 打开那一份（v7.18 需求 b）。
 // 单份 AI 生成的通知带 related_id，光落到列表页还得用户自己找刚才那份。
-async function openFromQuery() {
+async function openMaterialFromQuery() {
   const mid = Number(route.query.material)
   if (mid) await openView({ id: mid })
 }
+
+// v7.53：/learning/materials?kp=<id>&kp_name=<名> 由知识点页的「到资料库看全部」带上。
+// 必须先写 filters 再拉列表，所以与 openMaterialFromQuery 分开；kp_name 只用于展示筛子。
+function applyKpQuery() {
+  const kp = Number(route.query.kp)
+  if (!kp) return
+  filters.kp = kp
+  kpFilterName.value = String(route.query.kp_name || '')
+}
+
+onMounted(() => {
+  // v7.53：原先 loadMaterials() 与 openMaterialFromQuery() 并发，谁后回来谁覆盖列表，
+  // 带 ?kp= 进来会闪回整库；现在先把 URL 里的筛子读进状态再拉一次
+  // （旧的 onMounted 已合并到本处，不得再开第二个，否则列表会拉两次）
+  applyKpQuery()
+  loadMaterials(); loadFolders(); loadQuota(); openMaterialFromQuery()
+})
 </script>
 
 <style scoped>
@@ -582,6 +818,40 @@ async function openFromQuery() {
 .mat-anchor:hover { text-decoration: underline; }
 .meta-item { margin-left: 4px; }
 .mat-ops { flex-shrink: 0; }
+/* v7.54 批量态：工具条走 Element CSS 变量，暗色主题自动适配 */
+.batch-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+  padding: 8px 12px;
+  border: 1px solid var(--el-color-warning-light-5, #f3d19e);
+  background: var(--el-color-warning-light-9, #fdf6ec);
+  border-radius: 8px;
+}
+.batch-count { font-size: 13px; color: var(--el-color-warning, #e6a23c); font-weight: 600; }
+.mat-check { flex-shrink: 0; }
+/* v7.54 全域检索弹窗分区 */
+.gs-body { min-height: 120px; }
+.gs-group { margin-bottom: 14px; }
+.gs-head { display: flex; align-items: center; gap: 8px; font-size: 13px; margin-bottom: 4px; }
+.gs-title { font-weight: 600; }
+.gs-count { color: var(--el-text-color-secondary, #909399); }
+.gs-more { margin-left: auto; color: #06b6d4; cursor: pointer; }
+.gs-list { list-style: none; margin: 0; padding: 0; }
+.gs-list li {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+  font-size: 13px;
+}
+.gs-list li:hover { background: var(--el-fill-color-light, #f5f7fa); }
+.gs-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.gs-sub { color: var(--el-text-color-secondary, #909399); font-size: 12px; flex-shrink: 0; }
 .view-head { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; flex-wrap: wrap; }
 .view-meta { color: #909399; font-size: 12px; flex: 1; }
 /* v7.44 举报弹窗提示（走 Element CSS 变量，暗色主题自动适配）*/

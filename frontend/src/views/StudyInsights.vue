@@ -424,7 +424,20 @@ function fmtTime(iso) {
     : `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
 }
 
+// v7.54 全域检索：本页只新增一个入口 `?q=`。setup 阶段先把它灌进搜索框，
+// onMounted 里的 load() 才能按同一个词拉列表（反过来先拉后灌会闪回全部）
+function applyQuery() {
+  const v = String(route.query.q || '').trim()
+  if (v && v !== q.value) q.value = v
+}
+applyQuery()
+
 async function load() {
+  // 地址栏要跟搜索框对上：用户清了词又 F5，不该把已经清掉的筛选恢复回来
+  const want = q.value.trim()
+  if (want !== String(route.query.q || '')) {
+    router.replace({ query: { ...route.query, q: want || undefined } })
+  }
   loading.value = true
   try {
     const params = { page: page.value, size: size.value, kind: kind.value }
