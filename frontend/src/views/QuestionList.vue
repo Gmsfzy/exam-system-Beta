@@ -182,8 +182,8 @@
         </div>
         
         <div v-if="q.knowledge" class="knowledge-tags">
-          <el-tag v-for="(tag, idx) in q.knowledge.split(',').filter(t => t.trim())" :key="idx" size="small" effect="plain">
-            {{ tag.trim() }}
+          <el-tag v-for="(tag, idx) in toKpArray(q.knowledge)" :key="idx" size="small" effect="plain">
+            {{ tag }}
           </el-tag>
         </div>
         <div v-if="q.tags && q.tags.length" class="free-tags">
@@ -484,6 +484,14 @@
           </div>
         </el-form-item>
 
+        <el-form-item label="知识点">
+          <el-select v-model="form.knowledge" multiple filterable allow-create default-first-option
+                     placeholder="优先从下拉里选已有知识点（可输入新名后回车）" style="width: 100%;">
+            <el-option v-for="k in kpOptions" :key="k.id" :label="k.name" :value="k.name" />
+          </el-select>
+          <span class="form-tip">名称能对上<strong>本专业</strong>已有知识点时自动挂进知识图谱（单题上限 5 个）；对不上不会新建知识点，请到「知识图谱」先建点</span>
+        </el-form-item>
+
         <el-form-item label="公开到公共题库">
           <el-switch v-model="form.is_public" />
           <span class="form-tip" style="margin-left: 10px;">开启后其他教师可在「公共题库」中查看本题</span>
@@ -542,8 +550,8 @@
         <div v-if="detailQuestion.knowledge" class="detail-section">
           <h4>知识点</h4>
           <div class="knowledge-list">
-            <el-tag v-for="(tag, idx) in detailQuestion.knowledge.split(',').filter(t => t.trim())" :key="idx" size="small">
-              {{ tag.trim() }}
+            <el-tag v-for="(tag, idx) in toKpArray(detailQuestion.knowledge)" :key="idx" size="small">
+              {{ tag }}
             </el-tag>
           </div>
         </div>
@@ -674,6 +682,7 @@ const handleMajorChange = () => {
 
 const handleMajorChangeInForm = () => {
   form.value.course_id = ''
+  fetchKpOptions(form.value.major_id)   // v7.56 知识点候选跟专业走（同名 KP 跨专业各一行）
 }
 
 const handleTypeChange = () => {
@@ -685,8 +694,32 @@ const handleTypeChange = () => {
 const form = ref({
   id: null, content: '', type: 'single_choice', difficulty: 'medium',
   major_id: '', course_id: '', options: '', answer: '', analysis: '', source: 'manual',
-  material: '', material_group: '', tags: [], language: 'python'
+  material: '', material_group: '', tags: [], language: 'python', knowledge: []
 })
+
+// v7.56 建题/编辑接知识点：候选只取本专业 active 知识点（与后端 link_question_kps_by_names
+// 的限定口径一致），所以切专业必须重拉，否则拿着旧专业的名字去挂新专业的题永远挂不上。
+// 仍开 allow-create：教师自拟新名不会报错（只是挂不上），比硬拦着不让填友好。
+const kpOptions = ref([])
+const fetchKpOptions = async (majorId) => {
+  if (!majorId) {
+    kpOptions.value = []
+    return
+  }
+  try {
+    const res = await request.get('/api/learning/knowledge-points', { params: { major_id: majorId } })
+    kpOptions.value = res.data || []
+  } catch (e) {
+    kpOptions.value = []
+  }
+}
+
+// knowledge 列是个逗号串（AI 出题与历史数据都这么存），表单侧用数组承载多选。
+// 切串口径全页只这一处：列表/详情渲染也改成复用它，别再四处各写一个 split。
+const toKpArray = (val) => {
+  if (Array.isArray(val)) return val.map(s => String(s || '').trim()).filter(Boolean)
+  return String(val || '').split(/[,，、;；/]/).map(s => s.trim()).filter(Boolean)
+}
 
 // v4.7 编程题 OJ 用例编辑态
 const ojCases = ref([])
@@ -784,10 +817,11 @@ const fetchCourses = async () => {
 
 const openAddDialog = () => {
   isEdit.value = false
-  form.value = { id: null, content: '', type: 'single_choice', difficulty: 'medium', major_id: majors.value[0]?.id || '', course_id: '', options: '', answer: '', analysis: '', source: 'manual', is_public: false, tags: [], material: '', material_group: '', language: 'python' }
+  form.value = { id: null, content: '', type: 'single_choice', difficulty: 'medium', major_id: majors.value[0]?.id || '', course_id: '', options: '', answer: '', analysis: '', source: 'manual', is_public: false, tags: [], material: '', material_group: '', language: 'python', knowledge: [] }
   optionList.value = ['', '', '', '']
   uploadedFiles.value = []
   syncOjCases(null)
+  fetchKpOptions(form.value.major_id)   // v7.56 不拉候选就只能盲填，名字对不上就永远进不了图谱
   dialogVisible.value = true
 }
 
@@ -844,10 +878,12 @@ const handleImport = async () => {
       timeout: 60000
     })
     
-    const { success, count, message } = response.data
+    const { success, count, kp_linked, message } = response.data
     
     if (success) {
-      ElMessage.success(`导入成功！共导入 ${count} 道题目`)
+      // v7.56 导入也会挂知识点：不报名字教师不知道要不要去图谱补挂
+      ElMessage.success(`导入成功！共导入 ${count} 道题目`
+        + (kp_linked ? `，其中 ${kp_linked} 道已挂进知识点图谱` : ''))
       importDialogVisible.value = false
       fetchQuestions()
     } else {
@@ -871,10 +907,12 @@ const viewDetail = (q) => {
 const editDetailQuestion = () => {
   if (detailQuestion.value) {
     isEdit.value = true
-    form.value = { material: '', material_group: '', ...detailQuestion.value }
+    form.value = { material: '', material_group: '', knowledge: [], ...detailQuestion.value }
+    form.value.knowledge = toKpArray(detailQuestion.value.knowledge)   // 串→数组回显
     syncOptions()
     syncOjCases(detailQuestion.value)
     uploadedFiles.value = []
+    fetchKpOptions(form.value.major_id)
     detailVisible.value = false
     dialogVisible.value = true
   }
@@ -897,11 +935,13 @@ const updateSource = async () => {
 const handleCardAction = (cmd, q) => {
   if (cmd === 'edit') {
     isEdit.value = true
-    form.value = { material: '', material_group: '', ...q, is_public: !!q.is_public }
+    form.value = { material: '', material_group: '', knowledge: [], ...q, is_public: !!q.is_public }
+    form.value.knowledge = toKpArray(q.knowledge)                     // v7.56 串→数组回显
     syncOptions()
     syncOjCases(q)
     uploadedFiles.value = []
     if (!Array.isArray(form.value.tags)) form.value.tags = []
+    fetchKpOptions(form.value.major_id)
     dialogVisible.value = true
   } else if (cmd === 'delete') {
     deleteQuestion(q.id)
@@ -1060,6 +1100,9 @@ const saveQuestion = async () => {
     }
     // v4.7 OJ 用例：仅保留非空行；清空即回落 AI/人工评分
     form.value.test_cases = ojCases.value.filter(c => (c.input || '').trim() || (c.expected || '').trim())
+    // v7.56 浏览器实测撞到的既有缺陷：课程下拉未选时值是空串 ''，发去后端写 Integer 列
+    // 在 PostgreSQL 上直接 500（无效的类型 integer 输入语法），整条建题线断在这。
+    if (!form.value.course_id) form.value.course_id = null
     if (isEdit.value) {
       await request.put(`/api/questions/${form.value.id}`, form.value)
       ElMessage.success('更新成功')

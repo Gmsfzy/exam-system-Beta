@@ -117,6 +117,30 @@ def _normalize_tags(value):
         raise ValueError(f'标签数量不能超过{TAG_MAX_COUNT}个')
     return seen
 
+
+def _normalize_knowledge(value):
+    """知识点自由字符串归一（v7.56）：兼容字符串与数组，洗成半角逗号拼接的去重串。
+
+    只负责把 `Question.knowledge`（旧字符串列，检索与展示兜底）洗干净；切分直接
+    复用 `learning_engine.split_knowledge_tags`——口径只能有一份，这里自己再切
+    一遍等于埋两套规则（v7.55 候选恒为 0 就是口径分散查出来的）。
+    真正让题进学习闭环的是下面的 `link_question_kps_by_names` 写关联表。
+    """
+    from api.learning_engine import split_knowledge_tags
+    if value is None:
+        parts = []
+    elif isinstance(value, (list, tuple)):
+        parts = list(value)
+    else:
+        parts = [value]
+    tags = []
+    for p in parts:
+        for s in split_knowledge_tags(p):
+            if s not in tags:
+                tags.append(s)
+    return ','.join(tags)
+
+
 api_question_bp = Blueprint('api_question', __name__)
 
 # ── 同源常量（database/models.py String(N) 必须同步） ──────────────
@@ -132,6 +156,18 @@ _TYPE_ALLOWED = frozenset((
     QuestionTypeEnum.APPLICATION, QuestionTypeEnum.CALCULATION,
 ))
 _DIFF_ALLOWED = frozenset((DifficultyEnum.EASY, DifficultyEnum.MEDIUM, DifficultyEnum.HARD))
+
+
+def _blank_int_to_none(data, *keys):
+    """把下拉框「未选」回传的空串洗成 None（v7.56 浏览器实测撞到的既有缺陷）。
+
+    前端课程下拉初始值是 `''`，直接进 Integer 列在 PostgreSQL 上会整请求 500
+    （`无效的类型 integer 输入语法: ""`），SQLite 则默默存下空串不管列约束。
+    洗完 None 后，必填校验按原语义回 400，可选列正常落 NULL。
+    """
+    for k in keys:
+        if data.get(k) == '':
+            data[k] = None
 
 
 def _validate_question_strings(data):
@@ -258,6 +294,7 @@ def api_add_question():
     if err:
         return err
     data = request.get_json(silent=True) or {}
+    _blank_int_to_none(data, 'major_id', 'course_id')
     if not data.get('content') or not data.get('type') or not data.get('difficulty') or data.get('major_id') is None:
         return jsonify({'message': '缺少必要参数（content/type/difficulty/major_id）'}), 400
     try:
@@ -272,6 +309,7 @@ def api_add_question():
         options=_normalize_options(data.get('options')),
         answer=data.get('answer', ''),
         analysis=data.get('analysis', ''),
+        knowledge=_normalize_knowledge(data.get('knowledge')),   # v7.56 手动建题接知识点
         major_id=data['major_id'],
         course_id=data.get('course_id'),
         type=data['type'],
@@ -287,8 +325,24 @@ def api_add_question():
     )
     db.session.add(q)
     db.session.commit()
+    # v7.56 补 v7.55 文档登记的「第三处缺口」：手动建题过去连 knowledge 列都不写，
+    # 更不写 question_knowledge_point，而掌握度/图谱/节点练习/知识点抽题全从关联表取题
+    # ——教师手建的题看着在题库里，实际永远进不了学习闭环。挂接口径与 AI 出题完全复用
+    # 同一函数（只认同专业 active 知识点、单题上限 5、匹配不到绝不自动建 KP）。
+    # 题目已 commit，挂接属附带收益：单独兜异常 + rollback，不能把「建题成功」误报成失败。
+    kp_linked = None
+    if q.knowledge:
+        try:
+            from api.learning_engine import link_question_kps_by_names
+            kp_linked = len(link_question_kps_by_names(
+                db.session, q, q.knowledge, major_id=q.major_id))
+            db.session.commit()
+        except Exception:
+            db.session.rollback()
+            kp_linked = None
+            logger.exception("手动建题自动挂知识点失败（题目已正常入库）question=%s", q.id)
     invalidate_question_cache(major_id=data['major_id'], course_id=data.get('course_id'))
-    return jsonify({'message': '添加成功', 'id': q.id})
+    return jsonify({'message': '添加成功', 'id': q.id, 'kp_linked': kp_linked})
 
 @api_question_bp.route('/questions/<int:id>', methods=['PUT'])
 def api_update_question(id):
@@ -302,6 +356,7 @@ def api_update_question(id):
     old_major_id = q.major_id
     old_course_id = q.course_id
     data = request.get_json(silent=True) or {}
+    _blank_int_to_none(data, 'major_id', 'course_id')
     if not data.get('content') or not data.get('type') or not data.get('difficulty') or data.get('major_id') is None:
         return jsonify({'message': '缺少必要参数（content/type/difficulty/major_id）'}), 400
     try:
@@ -315,6 +370,8 @@ def api_update_question(id):
     q.options = _normalize_options(data.get('options'))
     q.answer = data.get('answer', '')
     q.analysis = data.get('analysis', '')
+    if 'knowledge' in data:                       # v7.56 编辑题接知识点（与建题同一归一口径）
+        q.knowledge = _normalize_knowledge(data.get('knowledge'))
     q.major_id = data['major_id']
     q.course_id = data.get('course_id')
     q.type = data['type']
@@ -332,12 +389,29 @@ def api_update_question(id):
     if 'is_public' in data:
         q.is_public = bool(data['is_public'])
     db.session.commit()
+    # v7.56 编辑后补挂关联：判定只看 q.knowledge 而不看 payload 是否带了该字段——
+    # 老题的字符串列里本就有值（AI 出题写的），改题干/换课程时顺手自愈补挂一次，
+    # 挂接口径与建题完全相同（同专业 active、上限 5、不建 KP）。
+    # 只补挂不解挂：教师在图谱/知识点弹窗手工挂的关联，不该被一次改文案悄悄删掉，
+    # 解挂一律走知识点侧接口；因此清空 knowledge 字符串也不会带走已有关联（如实边界）。
+    # 题目已 commit，挂接异常单独吞掉 + rollback，仍如实回 200。
+    kp_linked = None
+    if q.knowledge:
+        try:
+            from api.learning_engine import link_question_kps_by_names
+            kp_linked = len(link_question_kps_by_names(
+                db.session, q, q.knowledge, major_id=q.major_id))
+            db.session.commit()
+        except Exception:
+            db.session.rollback()
+            kp_linked = None
+            logger.exception("编辑题目自动挂知识点失败（题目已正常更新）question=%s", q.id)
     invalidate_question_cache(major_id=data['major_id'], course_id=data.get('course_id'))
     if old_major_id != data['major_id']:
         invalidate_question_cache(major_id=old_major_id)
     if old_course_id != data.get('course_id'):
         invalidate_question_cache(course_id=old_course_id)
-    return jsonify({'message': '更新成功'})
+    return jsonify({'message': '更新成功', 'kp_linked': kp_linked})
 
 @api_question_bp.route('/questions/<int:id>/oj_run', methods=['POST'])
 @limiter.limit('10 per minute')
@@ -498,7 +572,7 @@ def _parse_word_questions(file_storage):
     doc = Document(file_storage)
     questions = []
     current_major = ''
-    current_question = {'content': '', 'options': [], 'answer': '', 'analysis': '', 'type': 'single_choice', 'difficulty': 'medium', 'major': ''}
+    current_question = {'content': '', 'options': [], 'answer': '', 'analysis': '', 'type': 'single_choice', 'difficulty': 'medium', 'major': '', 'knowledge': ''}
     
     for para in doc.paragraphs:
         text = para.text.strip()
@@ -517,7 +591,7 @@ def _parse_word_questions(file_storage):
             if current_question['content']:
                 questions.append(current_question)
             
-            current_question = {'content': '', 'options': [], 'answer': '', 'analysis': '', 'type': 'single_choice', 'difficulty': 'medium', 'major': current_major}
+            current_question = {'content': '', 'options': [], 'answer': '', 'analysis': '', 'type': 'single_choice', 'difficulty': 'medium', 'major': current_major, 'knowledge': ''}
             
             type_match = re.search(r'【(.+?)】', text)
             if type_match:
@@ -544,6 +618,11 @@ def _parse_word_questions(file_storage):
         
         if text.startswith('解析：') or text.startswith('解析:'):
             current_question['analysis'] = text.replace('解析：', '').replace('解析:', '').strip()
+            continue
+        
+        # v7.56 Word 导入接知识点行（与 CSV/Excel 的「知识点」列同义，不写则留空）
+        if text.startswith('知识点：') or text.startswith('知识点:'):
+            current_question['knowledge'] = text.replace('知识点：', '').replace('知识点:', '').strip()
             continue
         
         if current_question['content']:
@@ -627,6 +706,7 @@ def api_import_questions():
         
         success_count = 0
         failed_count = 0
+        imported = []           # v7.56 记下导入的题，commit 后才能按 id 挂知识点关联
         
         for q_data in questions_data:
             try:
@@ -652,11 +732,17 @@ def api_import_questions():
                 course_name = q_data.get('course') or q_data.get('课程')
                 course = _get_or_create_course(course_name, major.id)
                 
+                # v7.56 导入接知识点列：表头认 knowledge / 知识点 / 知识点标签（兼容历史模板
+                # 大小写与叫法差异），Word 认「知识点：」行；没这列就是空串，旧模板不受影响。
+                knowledge_val = _normalize_knowledge(
+                    q_data.get('knowledge') or q_data.get('知识点') or q_data.get('知识点标签'))
+                
                 question = Question(
                     content=content,
                     options=options_json,
                     answer=answer,
                     analysis=analysis,
+                    knowledge=knowledge_val,
                     type=q_type,
                     difficulty=difficulty,
                     major_id=major.id,
@@ -664,11 +750,36 @@ def api_import_questions():
                     source='manual'
                 )
                 db.session.add(question)
+                imported.append(question)
                 success_count += 1
             except Exception as e:
                 failed_count += 1
         
         db.session.commit()
+        
+        # v7.56 导入的题同样补挂 question_knowledge_point，否则批量导的题依旧进不了
+        # 掌握度/图谱/知识点抽题闭环。逐题挂、逐题 commit：批量导入里一题的脏数据
+        # 不能废掉整批，异常只回滚该题那一笔挂接，已导入的题与已挂上的关联都保住。
+        from api.learning_engine import (kp_linked_question_count,
+                                        link_question_kps_by_names)
+        for question in imported:
+            if not question.knowledge:
+                continue
+            try:
+                if link_question_kps_by_names(db.session, question, question.knowledge,
+                                              major_id=question.major_id):
+                    db.session.commit()
+            except Exception:
+                db.session.rollback()
+                logger.exception("导入题目自动挂知识点失败（题目已正常导入）question=%s", question.id)
+        # 口径与 AI 出题一致：报「挂上的题数」而非关联条数，只统计本次导入这批。
+        # 统计失败不能把已成功的导入报成 500，回 null 与「统计过且为 0」区分开。
+        try:
+            kp_linked = kp_linked_question_count(db.session, [q.id for q in imported])
+        except Exception:
+            db.session.rollback()
+            logger.exception("导入题目知识点挂接统计失败（题目已正常导入）")
+            kp_linked = None
         
         invalidate_question_cache()
         
@@ -676,6 +787,7 @@ def api_import_questions():
             'success': True,
             'count': success_count,
             'failed': failed_count,
+            'kp_linked': kp_linked,
             'message': f'成功导入 {success_count} 道题目'
         })
     
@@ -709,6 +821,7 @@ def api_download_template(format):
         doc.add_paragraph('6. 题目类型默认：单选题（如需其他类型，请在题号后注明，如：第1题【多选题】）')
         doc.add_paragraph('7. 难度默认：中等（如需其他难度，请注明，如：难度：简单/中等/困难）')
         doc.add_paragraph('8. 专业名称：在题目前一行注明，如：【Python编程】')
+        doc.add_paragraph('9. 知识点（v7.56）：在答案/解析后加一行「知识点：XXX,YYY」，名称能对上本专业已有知识点时会自动挂进知识图谱（单题最多 5 个，对不上不自动新建）')
         
         doc.add_heading('示例题目', level=2)
         
@@ -721,6 +834,7 @@ def api_download_template(format):
         doc.add_paragraph('D. define')
         doc.add_paragraph('答案：B')
         doc.add_paragraph('解析：def是Python中定义函数的关键字')
+        doc.add_paragraph('知识点：函数定义')
         
         buf = io.BytesIO()
         doc.save(buf)
@@ -738,7 +852,7 @@ def api_download_template(format):
         
         wb = Workbook()
         ws = wb.active
-        ws.append(['题目内容', '专业', '题型', '难度', '选项(JSON格式)', '答案', '解析', '课程'])
+        ws.append(['题目内容', '专业', '题型', '难度', '选项(JSON格式)', '答案', '解析', '课程', '知识点'])
         ws.append([
             'Python中哪个关键字用于定义函数？',
             'Python编程',
@@ -747,7 +861,8 @@ def api_download_template(format):
             '["A. class", "B. def", "C. function", "D. define"]',
             'B',
             'def是Python中定义函数的关键字',
-            'Python基础'
+            'Python基础',
+            '函数定义,关键字'
         ])
         ws.append([
             '以下哪些是Python的内置数据类型？',
@@ -772,7 +887,7 @@ def api_download_template(format):
     
     output = io.StringIO()
     writer = csv.writer(output)
-    writer.writerow(['题目内容', '专业', '题型', '难度', '选项(JSON格式)', '答案', '解析', '课程'])
+    writer.writerow(['题目内容', '专业', '题型', '难度', '选项(JSON格式)', '答案', '解析', '课程', '知识点'])
     writer.writerow([
         'Python中哪个关键字用于定义函数？',
         'Python编程',
@@ -781,7 +896,8 @@ def api_download_template(format):
         '["A. class", "B. def", "C. function", "D. define"]',
         'B',
         'def是Python中定义函数的关键字',
-        'Python基础'
+        'Python基础',
+        '函数定义,关键字'
     ])
     writer.writerow([
         '以下哪些是Python的内置数据类型？',
