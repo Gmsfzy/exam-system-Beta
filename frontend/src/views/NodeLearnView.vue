@@ -250,6 +250,13 @@
       </el-dialog>
     </template>
 
+    <!-- v7.57 兜底空态：原先只有 `v-if=loading` / `v-else-if=node` 两档，一旦缺路径参数或
+         节点不在路径里就整页白屏（只弹一句 toast，页面上没有一个可点的出路） -->
+    <el-empty v-else :description="emptyReason || '节点信息加载失败'" :image-size="90">
+      <el-button type="primary" plain @click="$router.push('/learning/paths')">去学习路径</el-button>
+      <el-button plain @click="$router.push('/learning/today')">回今日学习</el-button>
+    </el-empty>
+
     <!-- v7.55 挂题面板与「我的知识点」、知识图谱共用同一组件 -->
     <KpQuestionBindDialog ref="bindRef" :major-id="path?.major_id" @bound="loadQuestions" />
   </div>
@@ -267,7 +274,11 @@ const route = useRoute()
 const router = useRouter()
 
 const nodeId = Number(route.params.nodeId)
-const pathId = Number(route.query.path || 0)
+// v7.57：`pathId` 原先只认 `?path=` 且是常量，而「今日学习」的继续学习 CTA 根本没带这个参数
+// （后端 `/learning/today` 的 `next_node` 早就下发了 `path_id`，前端没用），导致点进去必报
+// 「缺少路径参数」并白屏。现改成可自愈的 ref：缺失时按 nodeId 反查在读路径，并把 `?path=` 补回 URL。
+const pathId = ref(Number(route.query.path || 0))
+const emptyReason = ref('')
 
 const path = ref(null)
 const node = ref(null)
@@ -415,17 +426,66 @@ const statusClass = computed(() => ({
 
 const loadPath = async () => {
   try {
-    const res = await request.get(`/api/learning/paths/${pathId}`)
+    const res = await request.get(`/api/learning/paths/${pathId.value}`)
     path.value = res.data
     node.value = (res.data.nodes || []).find(n => n.id === nodeId)
     if (!node.value) {
       ElMessage.error('节点不存在或不属于该路径')
+      // 顺手修一个次生 bug：旧写法在这里 `return` 就跳出了函数末尾的 `loading.value = false`，
+      // 页面永远停在「加载中...」而不是落到空态引导
+      emptyReason.value = `节点 #${nodeId} 不在路径《${res.data.title || pathId.value}》里，可能已被删除或属于另一条路径`
+      loading.value = false
       return
     }
     await Promise.all([loadResources(), loadMyMaterials(), loadQuestions()])
     focusFromQuery()
-  } catch (e) { /* 拦截器已提示 */ }
+  } catch (e) {
+    emptyReason.value = '路径信息加载失败，请重试或回路径列表重新进入'
+  }
   loading.value = false
+}
+
+// 缺 `?path=` 时的自愈：先看哪条路径的「当前节点」正是要点开的这个（今日学习 CTA 的语义来源），
+// 再退到「唯一一条在读路径」，最后逐条比对在读路径的节点表；都命中不了才走空态引导。
+const resolvePathId = async () => {
+  if (pathId.value) return true
+  let list = []
+  try {
+    const res = await request.get('/api/learning/paths/enrollments/mine')
+    list = res.data || []
+  } catch (e) {
+    emptyReason.value = '无法定位该节点所属的学习路径'
+    return false
+  }
+  const active = list.filter(p => p.my_enrollment?.status === 'active')
+  let hit = list.find(p => p.my_enrollment?.current_node_id === nodeId)
+    || (active.length === 1 ? active[0] : null)
+  // 多条在读路径时，「当前节点」反查会漏掉路径里的非当前节点（比如手输 /learning/node/2）。
+  // 这里逐条拉一次节点表比对，把「无法确定」压缩到真的不属于任何在读路径的情况；
+  // 上限 10 条、命中即停，避免在读路径很多时反查变成一堆并发请求。
+  if (!hit) {
+    for (const p of active.slice(0, 10)) {
+      try {
+        const res = await request.get(`/api/learning/paths/${p.id}`)
+        if ((res.data?.nodes || []).some(n => n.id === nodeId)) {
+          hit = p
+          break
+        }
+      } catch (e) { /* 单条路径拉不到不影响其余反查 */ }
+    }
+  }
+  if (!hit) {
+    emptyReason.value = list.length
+      ? `有 ${list.length} 条学习路径，无法确定节点 #${nodeId} 属于哪一条，请从路径里进入`
+      : '你还没有加入任何学习路径，先去路径列表挑一条'
+    return false
+  }
+  pathId.value = hit.id
+  // 补回 URL：刷新/分享不再依赖这次反查
+  const query = { path: String(hit.id) }
+  if (route.query.focus) query.focus = route.query.focus
+  router.replace({ path: `/learning/node/${nodeId}`, query })
+  return true
 }
 
 // v7.43 A4：路径详情页带 ?focus=materials 进来时，滚动定位并短暂高亮资料区
@@ -493,7 +553,7 @@ const updateProgress = async (status) => {
   } catch (e) { /* 拦截器已提示 */ }
 }
 
-const goPathEnroll = () => router.push(`/learning/paths/${pathId}`)
+const goPathEnroll = () => router.push(`/learning/paths/${pathId.value}`)
 
 const openNotebook = () => {
   if (node.value?.notebook_id) router.push(`/learning/notebook?open=${node.value.notebook_id}`)
@@ -568,7 +628,7 @@ const deleteResource = async (r) => {
 const openUrl = (url) => window.open(url, '_blank')
 
 const goBack = () => {
-  if (pathId) router.push(`/learning/paths/${pathId}`)
+  if (pathId.value) router.push(`/learning/paths/${pathId.value}`)
   else router.push('/learning/paths')
 }
 
@@ -582,9 +642,8 @@ const resTypeLabel = (t) => ({
   text: '文本讲解', video: '视频', exercise: '练习', external_link: '外部链接',
 }[t] || t)
 
-onMounted(() => {
-  if (!pathId) {
-    ElMessage.error('缺少路径参数')
+onMounted(async () => {
+  if (!await resolvePathId()) {
     loading.value = false
     return
   }

@@ -171,8 +171,9 @@
       </div>
     </div>
 
-    <!-- 继续学习路径 CTA -->
-    <div v-if="data.next_node" class="panel next-node-cta" @click="$router.push(`/learning/node/${data.next_node.node_id}`)">
+    <!-- 继续学习路径 CTA（v7.57：必须带上 ?path=，节点页只认这个参数定位路径；
+         后端 next_node 里一直有 path_id，旧写法没拼进去，点进去必报「缺少路径参数」并白屏） -->
+    <div v-if="data.next_node" class="panel next-node-cta" @click="$router.push(`/learning/node/${data.next_node.node_id}?path=${data.next_node.path_id}`)">
       <div class="cta-icon"><el-icon :size="22" color="white"><Reading /></el-icon></div>
       <div class="cta-main">
         <span class="cta-title">继续学习：{{ data.next_node.title }}</span>
