@@ -33,6 +33,11 @@ jobs:
       TZ: 'UTC0'
     steps:
       - uses: actions/checkout@v4
+        # v7.64：静态门的反向验牙要读历史基线（git show <base>:path），
+        # 默认浅克隆只有 HEAD 一个提交，验牙会被跳过——全仓仅 100 余提交，
+        # 拉全历史代价可忽略，让这道门在 CI 上真正执行。
+        with:
+          fetch-depth: 0
 
       - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@v5

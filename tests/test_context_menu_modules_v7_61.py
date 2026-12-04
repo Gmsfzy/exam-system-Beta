@@ -9,9 +9,9 @@
   2) 卡片绑 @contextmenu.prevent 或 el-table 绑 @row-contextmenu
   3) 菜单函数存在且调用 openMenu(e/event, ...）
 
-用 git show HEAD: 验牙：HEAD 里各页菜单函数名全 0（本版新增），
-不是「改不改都绿」。注意 HEAD 仍停在 v7.58（v7.59/60/61 未提交，用户拍板暂不提交），
-故 StudyNotes/MaterialLibrary（v7.59 已接线）不在本门 12 页之列。
+用 git show 验牙：接线前基线（BASE 钉死 v7.57 提交）里各页菜单函数名全 0（本版新增），
+不是「改不改都绿」。不能用浮动 HEAD——代码提交推送后 CI 的 HEAD 已含新接线，
+对 HEAD 反向验牙必红（CI run #42/#43 即此根因），故钉死历史 commit。
 """
 import os
 import re
@@ -21,6 +21,8 @@ import pytest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 VIEWS = os.path.join(ROOT, 'frontend', 'src', 'views')
+# v7.57 提交：v7.58～v7.63 接线前最后一个提交点，验牙基线钉死于此
+BASE = '5dff3d6'
 
 # (文件, 绑定标记, 菜单函数名)
 PAGES = [
@@ -45,9 +47,10 @@ def _src(name):
 
 
 def _head(name):
-    old = subprocess.run(['git', 'show', f'HEAD:frontend/src/views/{name}'],
+    old = subprocess.run(['git', 'show', f'{BASE}:frontend/src/views/{name}'],
                          cwd=ROOT, capture_output=True, text=True, encoding='utf-8')
-    assert old.returncode == 0, f'git show HEAD:{name} 失败，门无法对旧码验牙'
+    if old.returncode != 0:
+        pytest.skip(f'基线 {BASE} 不可达（浅克隆环境），跳过反向验牙')
     return old.stdout
 
 
@@ -67,7 +70,7 @@ def test_menu_wired(name, binding, fn):
 
 @pytest.mark.parametrize('name,binding,fn', PAGES)
 def test_head_baseline_red(name, binding, fn):
-    """验牙：HEAD 旧码里绑定标记与菜单函数名均不存在，本门改前必红。"""
+    """验牙：接线前基线旧码里绑定标记与菜单函数名均不存在，本门改前必红。"""
     old = _head(name)
-    assert binding not in old, f'{name} 的 HEAD 码竟已有该绑定，验牙失效'
-    assert not re.search(rf'(?:async\s+)?(?:function\s+{fn}\s*\(|const\s+{fn}\s*=)', old), f'{name} 的 HEAD 码竟已有 {fn}，验牙失效'
+    assert binding not in old, f'{name} 的基线码竟已有该绑定，验牙失效'
+    assert not re.search(rf'(?:async\s+)?(?:function\s+{fn}\s*\(|const\s+{fn}\s*=)', old), f'{name} 的基线码竟已有 {fn}，验牙失效'

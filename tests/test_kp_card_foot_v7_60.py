@@ -9,14 +9,19 @@
   :deep(.el-button) margin-left 归零（EP 相邻按钮默认 12px 是溢出主力）
   .kp-time 补 white-space: nowrap（不再被挤成竖排）
 
-断言只扫 CSS 段，且用 git show HEAD: 反向验过牙：旧码三条旧规则原样在、
-新标记全 0（见 test_old_rules_gone_from_head），不是「改不改都绿」。
+断言只扫 CSS 段，且用 git show 反向验过牙：接线前基线（BASE 钉死 v7.57 提交）
+旧码三条旧规则原样在、新标记全 0（见 test_old_rules_gone_from_head），不是「改不改都绿」。
+验牙不能用浮动 HEAD——代码提交后 CI 的 HEAD 已含新样式，对 HEAD 验牙必红（CI run #42/#43）。
 """
 import os
 import subprocess
 
+import pytest
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 VUE = os.path.join(ROOT, 'frontend', 'src', 'views', 'MyKnowledge.vue')
+# v7.57 提交：v7.58～v7.63 接线前最后一个提交点，验牙基线钉死于此
+BASE = '5dff3d6'
 
 
 def _text():
@@ -32,9 +37,10 @@ def _style():
 
 def _head_style():
     old = subprocess.run(
-        ['git', 'show', 'HEAD:frontend/src/views/MyKnowledge.vue'],
+        ['git', 'show', f'{BASE}:frontend/src/views/MyKnowledge.vue'],
         cwd=ROOT, capture_output=True, text=True, encoding='utf-8')
-    assert old.returncode == 0, 'git show HEAD 失败，门无法对旧码验牙'
+    if old.returncode != 0:
+        pytest.skip(f'基线 {BASE} 不可达（浅克隆环境），跳过反向验牙')
     t = old.stdout
     i = t.index('<style scoped>')
     return t[i:]
@@ -64,7 +70,7 @@ class TestKpCardFootV760:
             '时间不加 nowrap 会被按钮区挤成「尚未学习」竖排'
 
     def test_old_rules_gone_from_head(self):
-        """验牙：HEAD 旧码里这三条旧规则原样在、新标记全 0"""
+        """验牙：接线前基线旧码里这三条旧规则原样在、新标记全 0"""
         old = _head_style()
         assert '.kp-foot { display: flex; justify-content: space-between; align-items: center; }' in old
         assert '.kp-acts { display: flex; align-items: center; gap: 2px; }' in old

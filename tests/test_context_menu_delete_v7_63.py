@@ -10,13 +10,19 @@
   - CompetitionPlaza / HomeworkStudent 不加：删除语义不在参与侧页面，
     已分别由 CompetitionManage / HomeworkManage 的菜单覆盖（如实登记）
 
-用 git show HEAD 验牙：HEAD 停在 v7.58，上述新字符串全不存在，改前必红。
+用 git show 验牙：基线钉在接线前最后一个提交点（BASE），上述新字符串全不存在，改前必红。
+注意：不能用浮动 HEAD——本分支代码提交推送后 CI 的 HEAD 已含新接线，
+对 HEAD 反向验牙必红（CI run #42/#43 即此根因），故钉死历史 commit。
 """
 import os
 import subprocess
 
+import pytest
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 VIEWS = os.path.join(ROOT, 'frontend', 'src', 'views')
+# v7.57 提交：v7.58～v7.63 接线前最后一个提交点，验牙基线钉死于此
+BASE = '5dff3d6'
 
 MK_NEW = [
     "import { ElMessage, ElMessageBox } from 'element-plus'",
@@ -41,9 +47,10 @@ def _read(name):
 
 
 def _head(name):
-    old = subprocess.run(['git', 'show', f'HEAD:frontend/src/views/{name}'],
+    old = subprocess.run(['git', 'show', f'{BASE}:frontend/src/views/{name}'],
                          cwd=ROOT, capture_output=True, text=True, encoding='utf-8')
-    assert old.returncode == 0, f'git show HEAD:{name} 失败，门无法对旧码验牙'
+    if old.returncode != 0:
+        pytest.skip(f'基线 {BASE} 不可达（浅克隆环境），跳过反向验牙')
     return old.stdout
 
 
@@ -60,10 +67,10 @@ def test_bountyplaza_menu_delete_wired():
 
 
 def test_head_baseline_red():
-    """验牙：HEAD 旧码里没有这些删除接线，本门改前必红。"""
+    """验牙：接线前基线旧码里没有这些删除接线，本门改前必红。"""
     mk = _head('MyKnowledge.vue')
     for s in MK_NEW:
-        assert s not in mk, f'MyKnowledge.vue 的 HEAD 码竟已有 {s}，验牙失效'
+        assert s not in mk, f'MyKnowledge.vue 的基线码竟已有 {s}，验牙失效'
     bp = _head('BountyPlaza.vue')
     for s in BP_NEW:
-        assert s not in bp, f'BountyPlaza.vue 的 HEAD 码竟已有 {s}，验牙失效'
+        assert s not in bp, f'BountyPlaza.vue 的基线码竟已有 {s}，验牙失效'
