@@ -49,7 +49,7 @@
           <el-button type="primary" :icon="Plus" @click="openScheme()">新增计分组件</el-button>
           <span class="muted small">权重按 Σ 归一，未必要凑满 100；聚合口径：平均(仅已完成)/全部(未交计0)/最优(取最高)</span>
         </div>
-        <el-table :data="schemes" border stripe size="small" class="mt10">
+        <el-table :data="schemes" border stripe size="small" class="mt10" @row-contextmenu="schemeMenu">
           <el-table-column label="类型" width="110">
             <template #default="{ row }">
               <el-tag size="small" :type="row.component_type === 'exam' ? 'warning' : 'success'" effect="plain">
@@ -135,6 +135,7 @@
 import { ref, reactive, computed, onMounted } from 'vue'
 import { Tickets, Refresh, Plus } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import { openMenu } from '../utils/contextMenu'
 import request from '../utils/request'
 import { useAuthStore } from '../stores/auth'
 
@@ -197,6 +198,14 @@ const reload = async () => {
 }
 
 const onCourseChange = () => reload()
+
+// v7.61 六大模块右键菜单：成绩册权重方案行，动作 100% 复用卡上既有函数
+const schemeMenu = (row, column, event) => {
+  openMenu(event, [
+    { label: '编辑', icon: 'EditPen', onClick: () => openScheme(row) },
+    { label: '删除', icon: 'Delete', danger: true, divided: true, onClick: () => delScheme(row) },
+  ])
+}
 
 const openScheme = (row) => {
   if (row) Object.assign(schemeForm, { id: row.id, component_type: row.component_type, name: row.name, weight: row.weight, aggregate: row.aggregate })

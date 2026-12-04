@@ -67,6 +67,7 @@
         :key="exam.id"
         class="exam-card"
         :class="exam.status"
+        @contextmenu.prevent="examMenu($event, exam)"
       >
         <div class="card-header">
           <span :class="['badge-status', exam.status]">{{ statusLabels[exam.status] }}</span>
@@ -552,6 +553,7 @@
 import { ref, computed, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import { openMenu } from '../utils/contextMenu'
 import { Plus, Search, MoreFilled, Calendar, Clock, Document, Star, Bell, User, Delete } from '@element-plus/icons-vue'
 import request from '../utils/request'
 import { useCatalogGroups, isSelfLearnItem, SELF_LEARN_GROUP_LABEL } from '../utils/catalog'
@@ -843,6 +845,29 @@ const aiInspectExam = async (exam) => {
 
 const severityLabels = { high: '严重', medium: '中等', low: '提示' }
 const severityTagType = { high: 'danger', medium: 'warning', low: 'info' }
+
+// v7.61 考试卡片右键菜单：动作全部转发既有 handleDropdownAction / 页内函数，零新逻辑
+const examMenu = (e, exam) => {
+  const items = [
+    { label: '智能组卷', icon: 'MagicStick', onClick: () => handleDropdownAction('smart', exam) },
+    { label: '管理题目', icon: 'Tickets', onClick: () => handleDropdownAction('questions', exam) },
+    { label: '编辑', icon: 'EditPen', onClick: () => handleDropdownAction('edit', exam) },
+  ]
+  if (exam.status === 'draft' || exam.status === 'ended') {
+    items.push({ label: exam.status === 'ended' ? '重新发布' : '发布考试', icon: 'Star', divided: true,
+      onClick: () => publishExam(exam.id) })
+  }
+  if (exam.status === 'published') {
+    items.push({ label: '结束考试', icon: 'Bell', divided: true, onClick: () => endExam(exam.id) })
+    items.push({ label: '实时监考', icon: 'VideoCamera', onClick: () => handleDropdownAction('monitor', exam) })
+  }
+  if (exam.status === 'ended') {
+    items.push({ label: '查看成绩', icon: 'User', divided: true, onClick: () => viewResults(exam.id) })
+  }
+  items.push({ label: '导出成绩', icon: 'Download', onClick: () => handleDropdownAction('export', exam) })
+  items.push({ label: '删除考试', icon: 'Delete', danger: true, divided: true, onClick: () => handleDropdownAction('delete', exam) })
+  openMenu(e, items)
+}
 
 const handleDropdownAction = async (action, exam) => {
   switch (action) {

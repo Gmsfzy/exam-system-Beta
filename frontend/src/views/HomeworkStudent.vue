@@ -47,7 +47,7 @@
     <template v-else>
     <el-empty v-if="!items.length" description="老师还没有发布作业" />
     <div v-else class="cards">
-      <el-card v-for="hw in items" :key="hw.id" class="hw-card" shadow="hover">
+      <el-card v-for="hw in items" :key="hw.id" class="hw-card" shadow="hover" @contextmenu.prevent="hwMenu($event, hw)">
         <div class="card-top">
           <span class="hw-title">{{ hw.title }}</span>
           <el-tag size="small" :type="hw.hw_type === 'open' ? 'success' : 'primary'" effect="plain">
@@ -82,6 +82,8 @@
 import { ref, onMounted, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { Notebook, Refresh, UserFilled } from '@element-plus/icons-vue'
+import { ElMessage } from 'element-plus'
+import { openMenu } from '../utils/contextMenu'
 import request from '../utils/request'
 
 const router = useRouter()
@@ -114,6 +116,17 @@ const btnText = (hw) => {
 }
 
 const go = (hw) => router.push(`/homeworks/${hw.id}/take`)
+
+// v7.61 卡片右键菜单：主动作复用 go/btnText（去作答/查看随提交态变化），零新逻辑
+const hwMenu = (e, hw) => {
+  openMenu(e, [
+    { label: btnText(hw), icon: 'EditPen', onClick: () => go(hw) },
+    { label: '复制标题', icon: 'DocumentCopy', divided: true, onClick: () => {
+      navigator.clipboard.writeText(hw.title)
+      ElMessage.success('已复制标题')
+    } },
+  ])
+}
 
 onMounted(load)
 </script>

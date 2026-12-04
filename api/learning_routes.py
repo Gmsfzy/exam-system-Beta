@@ -545,6 +545,33 @@ def _kp_path_map(kp_ids):
     return out
 
 
+def _kp_plan_map(user_id, kp_ids):
+    """v7.62 KP→计划任务反查 {kp_id: [task]}：一次 IN join 批量。口径与前端「加入计划」
+    选择器对齐（非 completed：active+paused 都算，否则挂进暂停计划会“加了但看不见”），
+    只看未完成任务，截止日升序含逾期，单 KP 截 3 条防卡面长列表。"""
+    ids = sorted({k for k in kp_ids if k})
+    if not ids:
+        return {}
+    rows = db.session.query(StudyPlanTask, StudyPlan.title) \
+        .join(StudyPlan, StudyPlanTask.plan_id == StudyPlan.id) \
+        .filter(StudyPlan.user_id == user_id, StudyPlan.status.in_(('active', 'paused')),
+                StudyPlanTask.knowledge_point_id.in_(ids),
+                StudyPlanTask.status != 'done') \
+        .order_by(StudyPlanTask.knowledge_point_id,
+                  func.coalesce(StudyPlanTask.due_date, date(9999, 12, 31))) \
+        .all()
+    today = local_today()
+    out = defaultdict(list)
+    for t, ptitle in rows:
+        if len(out[t.knowledge_point_id]) >= 3:
+            continue
+        out[t.knowledge_point_id].append({
+            'task_id': t.id, 'plan_id': t.plan_id, 'plan_title': ptitle, 'title': t.title,
+            'due_date': t.due_date.isoformat() if t.due_date else None,
+            'overdue': bool(t.due_date and t.due_date < today)})
+    return out
+
+
 def _task_to_dict(t, kp_paths=None):
     kp = t.knowledge_point
     return {
@@ -5056,6 +5083,8 @@ def api_my_knowledge():
 
     # v7.43 方案 A6：反链「该 KP 属于哪些学习路径」，一次 IN join 批量（A7 的 _kp_path_map 同源）
     paths_map = _kp_path_map(kp_ids)
+    # v7.62 「我的知识点」↔「学习计划」联动：KP 卡反查进行中计划未完成任务（同款批量口径）
+    plans_map = _kp_plan_map(user.id, kp_ids)
 
     # v7.54 该知识点名下挂了几道题：决定前端「练 5 题」是真能点还是该换成「挂题」。
     # 一次 GROUP BY 取齐，不逐 KP 查（旧口径在这栽过 N+1，见 L5051 的批量写法）
@@ -5109,6 +5138,7 @@ def api_my_knowledge():
             'wrong_count': wrong_kp_count.get(kp.id, 0),
             'question_count': qcnt.get(kp.id, 0),   # v7.54：0 道题的知识点练不了，前端据此换文案
             'in_paths': paths_map.get(kp.id, []),   # v7.43 A6：路径反链
+            'in_plans': plans_map.get(kp.id, []),   # v7.62：计划任务反链
             'last_verified_at': iso_local(m.last_verified_at) if m else None,
         })
 
@@ -8002,6 +8032,20 @@ def _material_to_dict(m, with_content=False, current_user_id=None):
         d['is_favorited'] = any(f.user_id == current_user_id for f in m.favorites)
     if with_content:
         d['content'] = m.content
+        # v7.58 内嵌阅读/编辑面板要显示 专业→课程→章节 面包屑并预选知识点下拉，
+        # 链路只在详情（with_content）补：列表 200 行逐行懒加载三连查不值得
+        kp = m.knowledge_point
+        if kp is not None:
+            ch = kp.chapter
+            co = ch.course if ch else None
+            mj = co.major if co else None
+            d.update({'chapter_id': ch.id if ch else None,
+                      'chapter_name': ch.name if ch else None,
+                      'course_id': co.id if co else None,
+                      'course_name': co.name if co else None,
+                      'major_id': mj.id if mj else None,
+                      'major_name': mj.name if mj else None,
+                      'kp_status': kp.status})
     return d
 
 
@@ -8098,6 +8142,12 @@ def api_material_list():
     folder_id = request.args.get('folder_id', type=int)
     kp_id = request.args.get('knowledge_point_id', type=int)
     fav_only = request.args.get('favorite') == '1'
+    # v7.58 知识点索引：按 专业/课程/章节 层级筛选。只对「我的资料」生效——收藏栏走
+    # MaterialFavorite、公开栏走 /explore，与 v7.53 不吃 knowledge_point_id 同一条口径
+    major_id = request.args.get('major_id', type=int)
+    course_id = request.args.get('course_id', type=int)
+    chapter_id = request.args.get('chapter_id', type=int)
+    untagged = request.args.get('untagged') == '1'
 
     if fav_only:
         # v7.54 修一个真缺陷：收藏栏此前只认 favorite=1，把顶部搜索框的 q 与形态
@@ -8128,6 +8178,22 @@ def api_material_list():
         # 资料桥一致：只认本人 active，他人公开资料不混进「我的」视图）
         if kp_id:
             query = query.filter(StudyMaterial.knowledge_point_id == kp_id)
+        if untagged:
+            # 未挂知识点桶：层级筛选走 join，没挂的资料在任何一级都数不到它，
+            # 必须有这个显式出口，否则「全部 15 份 / 树上共 9 份」对不上账
+            query = query.filter(StudyMaterial.knowledge_point_id.is_(None))
+        elif major_id or course_id or chapter_id:
+            query = query.join(KnowledgePoint,
+                               StudyMaterial.knowledge_point_id == KnowledgePoint.id)
+            if chapter_id:
+                query = query.filter(KnowledgePoint.chapter_id == chapter_id)
+            if course_id or major_id:
+                query = query.join(Chapter, KnowledgePoint.chapter_id == Chapter.id)
+                if course_id:
+                    query = query.filter(Chapter.course_id == course_id)
+                if major_id:
+                    query = (query.join(Course, Chapter.course_id == Course.id)
+                             .filter(Course.major_id == major_id))
         mats = query.order_by(StudyMaterial.updated_at.desc()).limit(200).all()
     return jsonify({'items': [_material_to_dict(m, current_user_id=user.id) for m in mats],
                     'total': len(mats), 'kind_groups': _kind_groups(user)})
@@ -8160,6 +8226,99 @@ def _kind_groups(user):
     return out
 
 
+@api_learning_bp.route('/learning/materials/index', methods=['GET'])
+def api_material_index():
+    """v7.58 资料库知识点索引：专业→课程→章节→知识点 四级树 + 未挂知识点桶。
+
+    与 /learning/my-knowledge 的树不是一份：那边是「我的知识资产全景」（掌握度 ∪
+    笔记 ∪ 资料，含 0 资料的知识点），这边是纯导航——只收录真的沉淀过资料的知识点，
+    树上每个数字都必须点得出对应列表，不然就是引导失败的空分支（v7.14 资产驱动的
+    反向教训：资产页宁多勿空，导航页宁准勿空）。
+    已下线（deprecated）知识点的资料是真资产，照挂进树并标状态，不静默藏——
+    藏了之后「全部 N 份」与树上计数对不上，比多一个后缀难查得多。
+    """
+    user = verify_token()
+    if not user:
+        return jsonify({'message': '未登录'}), 401
+    rows = (db.session.query(StudyMaterial.knowledge_point_id,
+                             func.count(StudyMaterial.id))
+            .filter(StudyMaterial.user_id == user.id,
+                    StudyMaterial.status == 'active',
+                    StudyMaterial.knowledge_point_id.isnot(None))
+            .group_by(StudyMaterial.knowledge_point_id).all())
+    counts = dict(rows)
+    untagged_count = (StudyMaterial.query
+                      .filter(StudyMaterial.user_id == user.id,
+                              StudyMaterial.status == 'active',
+                              StudyMaterial.knowledge_point_id.is_(None))
+                      .count())
+
+    tree = {}
+    for kp in KnowledgePoint.query.filter(KnowledgePoint.id.in_(sorted(counts))).all():
+        ch = kp.chapter
+        course = ch.course if ch else None
+        major = course.major if course else None
+        # 0/「未分类」兜底链断的脏行（与 my-knowledge L5095 同法），这类节点前端不可点——
+        # 层级筛选走 join，id=0 发不出有效请求，藏掉反而对不上账
+        mk = (major.id if major else 0, major.name if major else '未分类')
+        ck = (course.id if course else 0, course.name if course else '未分类')
+        hk = (ch.id if ch else 0, ch.name if ch else '未分类',
+              (ch.order_num or 0) if ch else 0)
+        tree.setdefault(mk, {}).setdefault(ck, {}).setdefault(hk, []).append(kp)
+
+    majors_out = []
+    for (mid_, mname), courses in tree.items():
+        courses_out = []
+        for (cid, cname), chapters in courses.items():
+            chapters_out = []
+            for (hid, hname, horder), kp_list in chapters.items():
+                kp_list.sort(key=lambda x: (x.order_num or 0, x.id))
+                kp_out = [{'knowledge_point_id': k.id, 'name': k.name,
+                          'material_count': counts.get(k.id, 0),
+                          'kp_status': k.status} for k in kp_list]
+                chapters_out.append({'chapter_id': hid, 'name': hname,
+                                     '_order': horder,
+                                     'material_count': sum(x['material_count'] for x in kp_out),
+                                     'knowledge_points': kp_out})
+            chapters_out.sort(key=lambda c: (c['_order'], c['chapter_id'] or 0))
+            for c in chapters_out:
+                c.pop('_order')
+            courses_out.append({'course_id': cid, 'name': cname,
+                                'material_count': sum(c['material_count'] for c in chapters_out),
+                                'chapters': chapters_out})
+        courses_out.sort(key=lambda c: c['name'])
+        majors_out.append({'major_id': mid_, 'major_name': mname,
+                           'material_count': sum(c['material_count'] for c in courses_out),
+                           'courses': courses_out})
+    majors_out.sort(key=lambda m: m['major_name'])
+    return jsonify({'majors': majors_out, 'untagged_count': untagged_count,
+                    'kp_count': len(counts),
+                    'total': sum(counts.values()) + untagged_count})
+
+
+def _material_kp_arg(data):
+    """洗建/改资料 payload 里的 knowledge_point_id，回 (kp_id, 错误文案)。
+
+    - 未传/空串/0/null → (None, None)：等价于「不挂知识点」。空串必须洗，否则
+      进 Integer 外键列在 PostgreSQL 上直接 500（v7.56 收尾的同款坑）。
+    - 传了但不存在/已下线 → 回错误文案让调用方打 400，不静默丢弃：用户以为挂上了、
+      索引树里却永远找不到这份资料，比报一次错难查得多。
+    """
+    raw = data.get('knowledge_point_id')
+    if raw is None or raw == '' or raw == 0 or raw == '0':
+        return None, None
+    try:
+        kp_id = int(raw)
+    except (TypeError, ValueError):
+        return None, '知识点参数无效'
+    kp = db.session.get(KnowledgePoint, kp_id)
+    if not kp:
+        return None, '知识点不存在'
+    if kp.status != 'active':
+        return None, '该知识点已下线，请换一个选择'
+    return kp_id, None
+
+
 @api_learning_bp.route('/learning/materials', methods=['POST'])
 @limiter.limit(RateLimitConfig.DATA_WRITE)
 def api_material_create():
@@ -8171,6 +8330,9 @@ def api_material_create():
     title = str(data.get('title') or '').strip()
     if not title:
         return jsonify({'message': '资料标题不能为空'}), 400
+    kp_id, kp_err = _material_kp_arg(data)   # v7.58：不挂 kp 的资料进不了知识点索引
+    if kp_err:
+        return jsonify({'message': kp_err}), 400
     kind = data.get('kind') if data.get('kind') in _MATERIAL_KINDS else 'manual'
     folder_id = data.get('folder_id') or None
     if folder_id:
@@ -8181,6 +8343,7 @@ def api_material_create():
                       title=title[:200], content=str(data.get('content') or '')[:30000],
                       subject=str(data.get('subject') or '').strip()[:50] or None,
                       difficulty=str(data.get('difficulty') or '').strip()[:20] or None,
+                      knowledge_point_id=kp_id,
                       attachment_json=_normalize_attachments(data.get('attachments')) or None,
                       source='manual')
     db.session.add(m)
@@ -8266,6 +8429,13 @@ def api_material_update(mid):
         m.difficulty = str(data.get('difficulty') or '').strip()[:20] or None
     if 'is_public' in data:
         m.is_public = bool(data.get('is_public'))
+    if 'knowledge_point_id' in data:
+        # v7.58 补挂/改挂/解挂都走这里：显式传 null/空串即解挂（与 subject 等列同一套
+        # 「in data 才动」语义），校验不过回 400，不把用户选的知识点静默吞掉
+        kp_id, kp_err = _material_kp_arg(data)
+        if kp_err:
+            return jsonify({'message': kp_err}), 400
+        m.knowledge_point_id = kp_id
     if 'attachments' in data:
         # 整列重写而非追加：附件增删都走这里，避免两套口径（前端传全量列表）
         m.attachment_json = _normalize_attachments(data.get('attachments')) or None

@@ -45,7 +45,7 @@
     </el-empty>
 
     <div v-loading="loading" class="insight-grid">
-      <div v-for="i in items" :key="i.id" class="ins-card" @click="openViewer(i)">
+      <div v-for="i in items" :key="i.id" class="ins-card" @click="openViewer(i)" @contextmenu.prevent="insMenu($event, i)">
         <div class="ins-head">
           <span class="ins-title">{{ i.title }}</span>
           <el-tag v-if="i.is_public" size="small" type="success" effect="plain">已公开</el-tag>
@@ -330,6 +330,7 @@
 import { ref, reactive, computed, watch, onMounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import { openMenu } from '../utils/contextMenu'
 import { Search, Plus, MagicStick, Upload } from '@element-plus/icons-vue'
 import request from '../utils/request'
 import { errTip } from '../utils/errs'
@@ -480,6 +481,23 @@ const viewerVisible = ref(false)
 const viewerLoading = ref(false)
 const viewer = ref({})
 const isMine = computed(() => !viewer.value.owner || viewer.value.owner.id === auth.user?.id)
+
+// v7.61 六大模块右键菜单：心得卡片。导出/公私/发布/删除均作用于 viewer，先 openViewer 拉回详情再执行（同笔记页 withNote 模式）
+async function withInsight(row, fn) {
+  await openViewer(row)
+  fn()
+}
+
+function insMenu(e, i) {
+  openMenu(e, [
+    { label: '查看全文', icon: 'View', onClick: () => openViewer(i) },
+    { label: '编辑', icon: 'EditPen', divided: true, onClick: () => withInsight(i, editFromViewer) },
+    { label: '导出 Markdown', icon: 'Download', onClick: () => withInsight(i, exportMd) },
+    { label: i.is_public ? '设为私有' : '公开', icon: 'Share', onClick: () => withInsight(i, () => togglePublic(!i.is_public)) },
+    { label: '发布到社区', icon: 'ChatLineSquare', onClick: () => withInsight(i, openShare) },
+    { label: '删除', icon: 'Delete', danger: true, divided: true, onClick: () => withInsight(i, removeInsight) },
+  ])
+}
 
 async function openViewer(row) {
   viewer.value = { ...row }

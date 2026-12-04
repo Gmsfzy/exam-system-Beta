@@ -25,7 +25,7 @@
     <el-empty v-else-if="!competitions.length" description="暂无进行中的竞赛，敬请期待" />
 
     <div v-else class="comp-grid">
-      <div v-for="comp in competitions" :key="comp.id" class="comp-card">
+      <div v-for="comp in competitions" :key="comp.id" class="comp-card" @contextmenu.prevent="compMenu($event, comp)">
         <div class="card-top">
           <el-tag :type="statusTag(comp.status)" effect="dark" size="small">
             {{ statusLabel(comp.status) }}
@@ -103,6 +103,7 @@
 import { ref, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
+import { openMenu } from '../utils/contextMenu'
 import request from '../utils/request'
 import { Calendar, Clock, List, User, Trophy, Connection, Key, EditPen } from '@element-plus/icons-vue'
 
@@ -180,6 +181,28 @@ const openDs = (comp) => {
 
 const viewLeaderboard = (comp) => {
   router.push(`/competitions/${comp.id}/leaderboard`)
+}
+
+// v7.61 竞赛卡片右键菜单：动作全部复用卡底既有按钮函数与 canTake/canPk 条件，零新逻辑
+const compMenu = (e, comp) => {
+  const items = []
+  if (!comp.my_status && comp.status !== 'ended') {
+    items.push({ label: '报名参赛', icon: 'UserFilled', onClick: () => join(comp) })
+  }
+  if (canTake(comp)) {
+    items.push({ label: comp.my_status === 'playing' ? '继续答题' : '开始答题', icon: 'EditPen', divided: true, onClick: () => takeCompetition(comp) })
+  }
+  if (canPk(comp)) {
+    items.push({ label: '发起 PK', icon: 'Connection', divided: true, onClick: () => createPk(comp) })
+  }
+  if (comp.competition_type === 'project') {
+    items.push({ label: comp.my_status ? '我的作品' : '去提交作品', icon: 'Tickets', divided: true, onClick: () => openProject(comp) })
+  }
+  if (comp.competition_type === 'ds') {
+    items.push({ label: comp.my_status ? '进入数据赛' : '去参与', icon: 'DataLine', divided: true, onClick: () => openDs(comp) })
+  }
+  items.push({ label: '排行榜', icon: 'Trophy', divided: !items.length, onClick: () => viewLeaderboard(comp) })
+  openMenu(e, items)
 }
 
 const loadSeries = async () => {

@@ -37,7 +37,7 @@
     <el-empty v-else-if="!competitions.length" description="还没有创建竞赛，点击右上角创建" />
 
     <div v-else class="comp-list">
-      <div v-for="comp in competitions" :key="comp.id" class="comp-card">
+      <div v-for="comp in competitions" :key="comp.id" class="comp-card" @contextmenu.prevent="compMenu($event, comp)">
         <div class="comp-main">
           <div class="comp-title-row">
             <h3 class="comp-title">{{ comp.title }}</h3>
@@ -296,6 +296,7 @@
 import { ref, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import { openMenu } from '../utils/contextMenu'
 import request from '../utils/request'
 import { Calendar, Clock, List, Star, User, Plus, Connection } from '@element-plus/icons-vue'
 
@@ -372,6 +373,23 @@ const reviewComp = async (p, action) => {
 const openCreate = () => {
   editForm.value = { id: null, title: '', description: '', timeRange: [], duration: 10, baseRatio: 0.7, speedRatio: 0.3, drawCount: 0, allowPk: true, accessMode: 'public', inviteCode: '', remindBefore: 0, compType: 'timed', prizePoints: 0 }
   editVisible.value = true
+}
+
+// v7.61 教师端竞赛卡片右键菜单：动作全部复用卡底既有按钮函数，状态分支口径与按钮 v-if 一致
+const compMenu = (e, comp) => {
+  const draftish = ['draft', 'rejected'].includes(comp.status)
+  const items = []
+  if (draftish) {
+    items.push({ label: '编辑', icon: 'EditPen', onClick: () => openEdit(comp) })
+    if (comp.competition_type === 'timed') items.push({ label: '选题', icon: 'Tickets', onClick: () => openQuestions(comp) })
+    items.push({ label: '发布', icon: 'Upload', divided: true, onClick: () => publish(comp) })
+  }
+  if (comp.status === 'ongoing') items.push({ label: '结束', icon: 'Bell', divided: true, onClick: () => endCompetition(comp) })
+  items.push({ label: '排行榜', icon: 'Trophy', divided: !items.length, onClick: () => viewLeaderboard(comp) })
+  if (comp.status !== 'draft') items.push({ label: '公告/资料', icon: 'ChatDotRound', onClick: () => openExtras(comp) })
+  if (comp.status === 'ended' && comp.frozen_points > 0) items.push({ label: '结算奖金', icon: 'Coin', onClick: () => settle(comp) })
+  if (comp.status !== 'ongoing') items.push({ label: '删除', icon: 'Delete', danger: true, divided: true, onClick: () => remove(comp) })
+  openMenu(e, items)
 }
 
 const openEdit = async (comp) => {

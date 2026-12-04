@@ -71,7 +71,8 @@
     <!-- ══ 卡片视图 ══ -->
     <div v-else class="plan-grid">
       <div v-for="p in plans" :key="p.id" :id="`plan-card-${p.id}`" class="plan-card"
-           :class="['st-' + p.status, { 'is-focus': focusId === p.id }]">
+           :class="['st-' + p.status, { 'is-focus': focusId === p.id }]"
+           @contextmenu.prevent="planMenu($event, p)">
         <div class="plan-header">
           <div class="ph-left">
             <span class="plan-ico">{{ statusIcon(p.status) }}</span>
@@ -135,6 +136,10 @@
                 <span class="type-ico">{{ typeIcon(t.task_type) }}</span>
                 {{ t.title }}
                 <el-tag v-if="t.auto_done" size="small" type="success" effect="plain" class="auto-badge">自动</el-tag>
+                <!-- v7.62 联动：任务挂了知识点则显名，点击直达「我的知识点」并定位该卡（?kp= 深链 v7.43 已支持） -->
+                <el-tag v-if="t.knowledge_point_id && t.knowledge_point_name" size="small" type="warning" effect="plain"
+                        class="task-kp-tag" title="去知识库查看该知识点"
+                        @click.stop="$router.push(`/learning/my-knowledge?kp=${t.knowledge_point_id}`)">📑 {{ t.knowledge_point_name }}</el-tag>
               </span>
               <span class="task-meta">
                 <span v-if="t.estimated_minutes" class="task-minutes">{{ t.estimated_minutes }} 分钟</span>
@@ -172,6 +177,11 @@
             v-model="newTaskTitle" size="small" placeholder="添加任务，如：看完第 3 章视频"
             maxlength="200" @keyup.enter="addTask(p)"
           />
+          <!-- v7.62 联动：新建任务可挂知识点（候选走 /knowledge-points，首次展开惰性拉），挂上即进掌握度闭环 -->
+          <el-select v-model="newTaskKp" size="small" filterable clearable placeholder="挂知识点(可选)"
+                     class="atp-kp" @visible-change="(v) => v && loadKps()">
+            <el-option v-for="k in kpOptions" :key="k.id" :label="k.name" :value="k.id" />
+          </el-select>
           <el-input-number v-model="newTaskMinutes" size="small" :min="5" :max="600" :step="5" style="width: 105px" />
           <el-date-picker v-model="newTaskDue" type="date" size="small" value-format="YYYY-MM-DD"
             placeholder="截止日" style="width: 130px" />
@@ -379,6 +389,7 @@
 import { ref, computed, onMounted, onUnmounted, nextTick, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import { openMenu } from '../utils/contextMenu'
 import { Download } from '@element-plus/icons-vue'
 import request from '../utils/request'
 
@@ -415,6 +426,18 @@ const aiDlgSource = ref('rule')
 const newTaskTitle = ref('')
 const newTaskMinutes = ref(30)
 const newTaskDue = ref(null)
+// v7.62 联动：新建任务可挂知识点（候选惰性拉，全局 active 知识点）
+const newTaskKp = ref(null)
+const kpOptions = ref([])
+const kpLoaded = ref(false)
+async function loadKps() {
+  if (kpLoaded.value) return
+  try {
+    const r = await request.get('/api/learning/knowledge-points')
+    kpOptions.value = (r.data || []).map(k => ({ id: k.id, name: k.name }))
+    kpLoaded.value = true
+  } catch (e) { /* 拦截器已提示 */ }
+}
 
 // 拖拽排序
 const drag = ref(null)   // { planId, fromIdx }
@@ -598,6 +621,17 @@ async function save() {
   } catch (e) {}
 }
 
+// v7.61 六大模块右键菜单：学习计划卡片，动作 100% 复用卡上既有函数，门控与按钮 v-if 同口径
+function planMenu(e, p) {
+  const items = [
+    { label: '编辑计划', icon: 'EditPen', onClick: () => showDialog(p) },
+    { label: '生成学习文档', icon: 'MagicStick', divided: true, onClick: () => genDocs(p, null) },
+  ]
+  if (p.status !== 'completed') items.push({ label: p.status === 'paused' ? '恢复计划' : '暂停计划', icon: 'VideoPlay', onClick: () => toggleStatus(p) })
+  items.push({ label: '删除计划', icon: 'Delete', danger: true, divided: true, onClick: () => removePlan(p) })
+  openMenu(e, items)
+}
+
 async function toggleStatus(p) {
   try {
     await request.post(`/api/learning/plans/${p.id}/pause`)
@@ -621,12 +655,15 @@ async function addTask(p) {
   if (!title) { ElMessage.warning('请填写任务标题'); return }
   try {
     await request.post(`/api/learning/plans/${p.id}/tasks`, {
-      title, task_type: 'custom', estimated_minutes: newTaskMinutes.value,
+      title, task_type: newTaskKp.value ? 'knowledge_point' : 'custom',
+      estimated_minutes: newTaskMinutes.value,
+      knowledge_point_id: newTaskKp.value || undefined,
       due_date: newTaskDue.value || undefined,
     })
     newTaskTitle.value = ''
     newTaskMinutes.value = 30
     newTaskDue.value = null
+    newTaskKp.value = null
     load()
   } catch (e) {}
 }
@@ -1100,6 +1137,10 @@ watch(() => route.query.plan, () => focusFromQuery())
 .task-path-link:hover { text-decoration: underline; }
 .type-ico { margin-right: 4px; }
 .auto-badge { margin-left: 6px; vertical-align: middle; }
+/* v7.62 联动：任务行 KP 胶囊（可点回知识库）与新建行挂知识点下拉 */
+.task-kp-tag { margin-left: 6px; cursor: pointer; vertical-align: middle; }
+.task-kp-tag:hover { opacity: 0.8; }
+.atp-kp { width: 150px; flex: 0 0 auto; }
 .task-meta { display: flex; gap: 6px; align-items: center; }
 .task-minutes { font-size: 11px; color: var(--text-muted); }
 .task-progress { display: flex; align-items: center; gap: 8px; margin-top: 4px; }

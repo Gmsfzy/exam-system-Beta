@@ -68,7 +68,8 @@
           <div v-if="!filteredKps.length" class="panel"><el-empty :image-size="52" description="该范围暂无知识点" /></div>
           <div class="kp-grid">
             <div v-for="kp in filteredKps" :key="kp.knowledge_point_id" class="panel kp-card"
-                 :data-kp="kp.knowledge_point_id" :class="{ 'kp-focus': kp.knowledge_point_id === focusKpId }">
+                 :data-kp="kp.knowledge_point_id" :class="{ 'kp-focus': kp.knowledge_point_id === focusKpId }"
+                 @contextmenu.prevent="kpMenu($event, kp)">
               <div class="kp-top">
                 <el-progress type="circle" :width="58" :stroke-width="5"
                              :percentage="Math.round(kp.mastery_shown)" :color="masteryColor(kp.mastery_shown)" />
@@ -117,6 +118,13 @@
                 <span v-for="p in kp.in_paths" :key="p.path_id" class="kp-path-tag"
                       @click="$router.push(`/learning/paths/${p.path_id}`)">🛤 属于路径「{{ p.title }}」→</span>
               </div>
+              <!-- v7.62 「我的知识点」↔「学习计划」联动：该 KP 挂在哪些进行中计划的未完成任务上，点击直达计划 -->
+              <div v-if="kp.in_plans && kp.in_plans.length" class="kp-plans">
+                <span v-for="pl in kp.in_plans" :key="pl.task_id" class="kp-plan-tag"
+                      :class="{ 'plan-over': pl.overdue }"
+                      :title="pl.title"
+                      @click="$router.push(`/learning/plan?plan=${pl.plan_id}`)">📅 {{ pl.plan_title }}{{ pl.due_date ? ' · ' + pl.due_date.slice(5) : '' }}{{ pl.overdue ? ' (逾期)' : '' }} →</span>
+              </div>
               <div class="kp-foot">
                 <span class="kp-time">{{ kp.last_verified_at ? '上次学习 ' + kp.last_verified_at.slice(0, 10) : '尚未学习' }}</span>
                 <div class="kp-acts">
@@ -147,6 +155,8 @@
                   <el-button size="small" text type="primary" @click="openNote(kp)">
                     {{ kp.has_note ? '编辑笔记' : '写笔记' }}
                   </el-button>
+                  <!-- v7.62 联动：一键把本知识点排进一个进行中计划（复用 POST /plans/<id>/tasks） -->
+                  <el-button size="small" text type="success" @click="openPlanPick(kp)">加入计划</el-button>
                 </div>
               </div>
             </div>
@@ -234,6 +244,20 @@
       </el-scrollbar>
     </el-dialog>
 
+    <!-- v7.62 联动：选一个进行中计划，把本知识点排成一个「掌握…并完成配套练习」任务 -->
+    <el-dialog v-model="planPick.visible" :title="`加入学习计划：${planPick.kp?.name || ''}`" width="480px" destroy-on-close>
+      <div v-loading="planPick.loading">
+        <el-empty v-if="!planPick.loading && !planPick.plans.length" description="还没有进行中的计划，先去「学习计划」建一个" />
+        <div v-else class="plan-pick-list">
+          <el-button v-for="pl in planPick.plans" :key="pl.id" class="plan-pick-item"
+                     :loading="planPick.addingId === pl.id" @click="addKpToPlan(pl)">
+            <span class="ppi-title">{{ pl.title }}</span>
+            <span class="ppi-meta">{{ pl.tasks_done || 0 }}/{{ pl.tasks_total || 0 }} · {{ pl.status === 'paused' ? '已暂停' : '进行中' }}</span>
+          </el-button>
+        </div>
+      </div>
+    </el-dialog>
+
     <!-- v7.54 挂题 / v7.55 抽成共用组件（知识图谱与路径节点页现在也接同一个面板） -->
     <KpQuestionBindDialog ref="bindRef" :major-id="scope?.majorId || null" @bound="load" />
   </div>
@@ -242,7 +266,8 @@
 <script setup>
 import { ref, computed, onMounted, watch, nextTick } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import { openMenu } from '../utils/contextMenu'
 import request from '../utils/request'
 import KnowledgeGraph from '../components/KnowledgeGraph.vue'
 import KnowledgeGraphView from './KnowledgeGraphView.vue'
@@ -487,6 +512,82 @@ const allUntouched = computed(() => filteredKps.value.length > 0 && untouchedCou
 const bindRef = ref(null)
 function openLink(kp) { bindRef.value?.open(kp) }
 
+// ── v7.62 联动：KP 卡一键加入进行中计划（选单 → POST /plans/<id>/tasks，后端早支持 knowledge_point_id）──
+const planPick = ref({ visible: false, kp: null, plans: [], loading: false, addingId: 0 })
+async function openPlanPick(kp) {
+  planPick.value = { visible: true, kp, plans: [], loading: true, addingId: 0 }
+  try {
+    const res = await request.get('/api/learning/plans')
+    // 只给未完成的计划（active/paused）可选，completed 不受理
+    planPick.value.plans = (res.data || []).filter(p => p.status !== 'completed')
+  } catch (e) { /* 拦截器已提示 */ }
+  planPick.value.loading = false
+}
+async function addKpToPlan(pl) {
+  const kp = planPick.value.kp
+  if (!kp || planPick.value.addingId) return
+  planPick.value.addingId = pl.id
+  try {
+    await request.post(`/api/learning/plans/${pl.id}/tasks`, {
+      title: `掌握「${kp.name}」并完成配套练习`, task_type: 'knowledge_point',
+      knowledge_point_id: kp.knowledge_point_id, question_count: 5, estimated_minutes: 45,
+    })
+    ElMessage.success(`已加入计划「${pl.title}」`)
+    planPick.value.visible = false
+    await load()   // 重拉 in_plans，卡上立即出现新任务反链
+  } catch (e) { /* 拦截器已提示 */ }
+  planPick.value.addingId = 0
+}
+
+// v7.61 卡片右键菜单：六大模块统一接入全局 ContextMenu，动作全部复用卡上既有函数，零新接口
+function kpMenu(e, kp) {
+  const items = [{ label: kp.has_note ? '编辑笔记' : '写总结笔记', icon: 'EditPen', onClick: () => openNote(kp) }]
+  if (kp.question_count) {
+    items.push({ label: `练 ${practiceCount(kp)} 题`, icon: 'Odometer', divided: true, onClick: () => startPractice(kp) })
+    items.push({ label: `题目管理（${kp.question_count}）`, icon: 'Link', onClick: () => openLink(kp) })
+  } else {
+    items.push({ label: '挂题（从题库选题关联）', icon: 'Link', divided: true, onClick: () => openLink(kp) })
+  }
+  items.push({ label: '生成文档（自动选形态）', icon: 'MagicStick', onClick: () => genForKp(kp, 'auto') })
+  if (kp.material_count) items.push({ label: '在资料库筛选', icon: 'Tickets', onClick: () => goMaterials(kp) })
+  items.push({ label: '加入学习计划', icon: 'Calendar', divided: true, onClick: () => openPlanPick(kp) })
+  if (kp.decay_risk) items.push({ label: '立即温习', icon: 'Refresh', divided: true, onClick: () => startKpReview(kp) })
+  // v7.63 菜单补删除：删的是「我挂在本 KP 下的资料」（共享主数据不可删），
+  // 删完后若无笔记/错题/掌握度资产，卡片才会离开知识库——确认文案如实告知
+  if (kp.material_count) items.push({ label: '删除本知识点资料', icon: 'Delete', danger: true, divided: true, onClick: () => delKpMaterials(kp) })
+  openMenu(e, items)
+}
+
+// v7.63 按 KP 整删本人资料：先拉全量 id（卡片上的 materials 是截断预览），
+// 再走批量接口 50 条一组（DATA_WRITE 限流 20/min，逐条删必撞 429，v7.54 同形口径）
+async function delKpMaterials(kp) {
+  let ids = []
+  try {
+    const res = await request.get('/api/learning/materials',
+      { params: { knowledge_point_id: kp.knowledge_point_id } })
+    ids = (res.data.items || []).map((m) => m.id)
+  } catch (e) { return /* 拦截器已提示 */ }
+  if (!ids.length) {
+    ElMessage.info('该知识点下没有你的资料')
+    return
+  }
+  try {
+    await ElMessageBox.confirm(
+      `将删除「${kp.name}」下你的全部 ${ids.length} 份资料；笔记、错题与掌握度不受影响。`,
+      '确认删除', { type: 'warning' })
+  } catch { return }
+  try {
+    let msg = ''
+    for (let i = 0; i < ids.length; i += 50) {
+      const res = await request.post('/api/learning/materials/batch',
+        { action: 'delete', ids: ids.slice(i, i + 50) })
+      msg = res.data.message || msg
+    }
+    ElMessage.success(msg || '已删除')
+    await load()
+  } catch (e) { /* 拦截器已提示 */ }
+}
+
 // ── v7.53 温习闭环 ──
 // 到期队列是「题」级的（ReviewItem 按题存），而卡片上的 decay_risk 是「知识点」级的
 // 遗忘风险，两者不同口径；所以页内给两个入口：顶部条＝整份队列，标签＝只看这一节
@@ -596,6 +697,20 @@ async function openMaterial(m) {
   font-size: 12px; color: #06b6d4; cursor: pointer;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
+/* v7.62 KP↔计划联动：计划反链标签（与路径标签同构，另用绿色区分） */
+.kp-plans { display: flex; flex-direction: column; gap: 3px; margin: 2px 0 4px; }
+.kp-plan-tag {
+  font-size: 12px; color: #10b981; cursor: pointer;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.kp-plan-tag.plan-over { color: #ef4444; }
+.plan-pick-list { display: flex; flex-direction: column; gap: 8px; }
+.plan-pick-item {
+  display: flex; justify-content: space-between; align-items: center;
+  width: 100%; margin: 0 !important; text-align: left;
+}
+.ppi-title { font-weight: 600; }
+.ppi-meta { font-size: 12px; color: var(--text-muted); margin-left: 12px; }
 .kp-path-tag:hover { text-decoration: underline; }
 .kp-top { display: flex; gap: 12px; align-items: center; }
 .kp-info { flex: 1; min-width: 0; }
@@ -626,9 +741,14 @@ async function openMaterial(m) {
 .mat-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-primary); }
 .kp-mats-link { margin-left: auto; font-size: 11px; color: var(--primary-color, #6366f1); }
 .kp-mats-link:hover { text-decoration: underline; }
-.kp-foot { display: flex; justify-content: space-between; align-items: center; }
-.kp-acts { display: flex; align-items: center; gap: 2px; }
-.kp-time { font-size: 11px; color: var(--text-muted); }
+/* v7.60：脚部由单行 space-between 改上下两行——卡片最窄 250px，扣掉 padding 只剩 ~218px，
+   四个按钮挤不下就把「尚未学习」压成竖排、把「编辑笔记」顶出卡片外；按钮区改可换行兼带兜底 */
+.kp-foot { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; width: 100%; }
+.kp-acts { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 6px; width: 100%; }
+/* 清掉 Element Plus 相邻按钮默认 margin-left:12px，间距统一由 gap 控制；
+   dropdown 里的按钮不吃 + 选择器，故直接 :deep 全部归零 */
+.kp-acts :deep(.el-button) { margin-left: 0; padding: 4px 8px; }
+.kp-time { font-size: 11px; color: var(--text-muted); white-space: nowrap; }
 /* v7.53：「需温习」从纯展示标签改成可点入口，得给出手形与可点提示 */
 .tag-btn { cursor: pointer; }
 .tag-btn:hover { opacity: .82; }

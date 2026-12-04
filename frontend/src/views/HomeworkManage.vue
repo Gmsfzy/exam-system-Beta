@@ -24,7 +24,7 @@
     </el-tabs>
 
     <el-empty v-if="!items.length" description="还没有作业，点击右上角新建" />
-    <el-table v-else :data="items" stripe>
+    <el-table v-else :data="items" stripe @row-contextmenu="hwRowMenu">
       <el-table-column prop="title" label="标题" min-width="200">
         <template #default="{ row }">
           <router-link :to="`/homeworks/${row.id}/grade`" class="link">{{ row.title }}</router-link>
@@ -537,6 +537,7 @@ import { ref, reactive, computed, onMounted, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { Notebook, Plus, Delete, ArrowDown, Upload, MagicStick, Download, Search } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import { openMenu } from '../utils/contextMenu'
 import request from '../utils/request'
 import { useCatalogGroups, isSelfLearnItem, SELF_LEARN_GROUP_LABEL } from '../utils/catalog'
 import { DIFFICULTY_OPTIONS, difficultyLabel } from '../utils/enums'
@@ -1041,6 +1042,24 @@ const doDelete = async (row) => {
   await request.delete(`/api/homeworks/${row.id}`)
   ElMessage.success('已删除')
   load()
+}
+
+// v7.61 作业行右键菜单（el-table 原生 row-contextmenu）：动作全部转发行按钮/更多下拉同一批函数
+const hwRowMenu = (row, column, event) => {
+  const items = [
+    { label: '成绩统计', icon: 'DataAnalysis', onClick: () => openStats(row) },
+    { label: '编辑', icon: 'EditPen', divided: true, disabled: row.status !== 'draft', onClick: () => openEdit(row) },
+  ]
+  if (row.status === 'draft') items.push({ label: '发布', icon: 'Upload', onClick: () => doPublish(row) })
+  if (row.status === 'published') {
+    items.push({ label: '关闭', icon: 'Bell', onClick: () => doClose(row) })
+    items.push({ label: '催交未交', icon: 'Message', onClick: () => doUrge(row) })
+  }
+  items.push({ label: '复制为草稿', icon: 'DocumentCopy', onClick: () => doCopy(row) })
+  items.push({ label: '讨论区', icon: 'ChatDotRound', onClick: () => onRowCommand('discuss', row) })
+  items.push({ label: '导出成绩', icon: 'Download', onClick: () => doExport(row) })
+  if (row.status === 'draft') items.push({ label: '删除草稿', icon: 'Delete', danger: true, divided: true, onClick: () => doDelete(row) })
+  openMenu(event, items)
 }
 
 const onRowCommand = (cmd, row) => {

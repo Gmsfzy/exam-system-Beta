@@ -41,7 +41,7 @@
     <!-- 列表 -->
     <el-empty v-if="!loading && records.length === 0" description="还没有错题，继续加油！" />
 
-    <div v-for="rec in records" :key="rec.id" class="wrong-card">
+    <div v-for="rec in records" :key="rec.id" class="wrong-card" @contextmenu.prevent="wrongMenu($event, rec)">
       <div class="wrong-header">
         <el-tag :type="sourceTagType(rec.source_type)" size="small">
           {{ sourceLabel(rec.source_type) }}
@@ -178,6 +178,7 @@ import { useRouter } from 'vue-router'
 import request from '../utils/request'
 import { errTip } from '../utils/errs'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import { openMenu } from '../utils/contextMenu'
 import { Loading, Search, MagicStick } from '@element-plus/icons-vue'
 import AIChatDialog from '../components/AIChatDialog.vue'
 import RichContent from '../components/RichContent.vue'
@@ -306,6 +307,19 @@ async function startPractice() {
 // v7.43 方案 A6：错题知识点直达知识库定位（资料/笔记/掌握度就地可见）
 function goLearnKp(k) {
   router.push(`/learning/my-knowledge?kp=${k.id}`)
+}
+
+// v7.61 六大模块右键菜单：错题卡片，动作 100% 复用卡上既有函数，门控与按钮 v-if/disabled 同口径
+function wrongMenu(e, rec) {
+  const items = [
+    { label: rec.is_mastered ? '取消掌握' : '标记已掌握', icon: 'Select', onClick: () => toggleMastered(rec) },
+    { label: rec.ai_analysis ? '重新归因' : 'AI 归因', icon: 'MagicStick', disabled: !!rec.answer_hidden, onClick: () => analyzeWrong(rec) },
+    { label: 'AI 答疑', icon: 'ChatDotRound', divided: true, onClick: () => openAsk(rec) },
+    { label: '社区求助', icon: 'User', onClick: () => askCommunity(rec) },
+  ]
+  if (rec.kps && rec.kps.length) items.push({ label: '去学知识点', icon: 'Reading', onClick: () => goLearnKp(rec.kps[0]) })
+  items.push({ label: '移除', icon: 'Delete', danger: true, divided: true, onClick: () => removeRecord(rec) })
+  openMenu(e, items)
 }
 
 // AI 逐题归因（结果持久化到错题记录，重做前可反复回看）

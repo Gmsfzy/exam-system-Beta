@@ -27,7 +27,7 @@
 
     <div class="ws-body">
       <!-- ── 左栏：搜索 / 周期笔记 / 书签 / 标签 / 笔记列表 ── -->
-      <aside class="ws-left">
+      <aside class="ws-left" :style="{ width: widths.left + 'px' }">
         <div class="left-search">
           <el-input v-model="searchKey" placeholder="搜索标题或正文"
                     clearable :prefix-icon="Search" @keyup.enter="load" @clear="load" />
@@ -108,7 +108,8 @@
           </div>
           <div v-loading="loading" class="note-list">
             <div v-for="n in sortedNotes" :key="n.id" class="note-item"
-                 :class="{ active: isActive(n.id), pinned: n.pinned }" @click="selectNote(n)">
+                 :class="{ active: isActive(n.id), pinned: n.pinned }" @click="selectNote(n)"
+                 @contextmenu.prevent="noteMenu($event, n)">
               <div class="ni-top">
                 <el-icon v-if="n.pinned" class="ni-pin" title="已置顶"><Top /></el-icon>
                 <span class="ni-title">{{ n.title }}</span>
@@ -134,6 +135,9 @@
           </div>
         </div>
       </aside>
+
+      <!-- v7.59 拖动条：按住左右拖改左栏宽，宽度记本机 -->
+      <div class="col-grip" @mousedown="startDrag('left', $event)"></div>
 
       <!-- ── 中栏：编辑 / 分栏 / 预览 ── -->
       <main class="ws-main">
@@ -211,8 +215,11 @@
         </div>
       </main>
 
+      <!-- v7.59 拖动条：改右栏宽（往右拖变窄） -->
+      <div class="col-grip" @mousedown="startDrag('right', $event)"></div>
+
       <!-- ── 右栏：属性 / 大纲 / 反链 / 局部图谱 ── -->
-      <aside class="ws-right">
+      <aside class="ws-right" :style="{ width: widths.right + 'px' }">
         <el-tabs v-model="rightTab" class="right-tabs">
           <el-tab-pane label="属性" name="props">
             <template v-if="hasActive">
@@ -477,6 +484,14 @@ import {
 import { listTemplates, renderTemplate, saveTemplate, removeTemplate } from '../utils/noteTemplates'
 import MdView from '../components/MdView.vue'
 import MdField from '../components/MdField.vue'
+import { openMenu } from '../utils/contextMenu'
+import { useResizable } from '../utils/useResizable'
+
+// v7.59 三栏可拖宽：左/右栏固定宽可拖，中栏弹性
+const { widths, startDrag } = useResizable('notes_cols', [
+  { key: 'left', def: 268, min: 180, max: 520, edge: 'left' },
+  { key: 'right', def: 288, min: 200, max: 560, edge: 'right' },
+])
 
 const router = useRouter()
 const route = useRoute()   // v7.54 全域检索带 ?q= 进来
@@ -814,6 +829,35 @@ async function togglePublic(on) {
   } catch (e) {
     active.is_public = !on
   }
+}
+
+// ── 右键菜单（v7.59）：在列表项上点右键就地操作，无需先选中再找按钮 ──
+// 复制/导出/删除都依赖 active，故先 selectNote 把这篇灌进 active 再执行；已选中则 selectNote 直接返回 true
+async function withNote(n, fn) {
+  const ok = await selectNote(n)
+  if (ok) await fn()
+}
+
+// 置顶：列表上直接改，不走「先打开再切开关再保存」的绕路
+async function togglePinNote(n) {
+  const to = !n.pinned
+  try {
+    await request.put(`/api/learning/notes/${n.id}`, { pinned: to })
+    ElMessage.success(to ? '已置顶' : '已取消置顶')
+    await load()
+  } catch (e) { /* 拦截器已提示 */ }
+}
+
+function noteMenu(e, n) {
+  openMenu(e, [
+    { label: '打开编辑', icon: 'EditPen', onClick: () => selectNote(n) },
+    { label: '复制 Markdown', icon: 'DocumentCopy', onClick: () => withNote(n, copyMarkdown) },
+    { label: '导出 .md', icon: 'Download', onClick: () => withNote(n, exportNote) },
+    { label: n.pinned ? '取消置顶' : '置顶', icon: 'Top', divided: true, checked: !!n.pinned,
+      onClick: () => togglePinNote(n) },
+    { label: isBookmarked(n.id) ? '移除书签' : '加书签', icon: 'Star', onClick: () => toggleBookmark(n.id) },
+    { label: '删除', icon: 'Delete', danger: true, divided: true, onClick: () => withNote(n, removeActive) },
+  ])
 }
 
 // ── 双链索引：标题 + 别名 ─────────────────────────────────
@@ -1651,6 +1695,11 @@ onBeforeUnmount(() => {
 .header-actions { display: flex; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
 
 .ws-body { flex: 1; display: flex; gap: 12px; min-height: 0; }
+
+/* v7.59 拖动条：6px 竖条，hover/拖动时高亮；gap 由 grip 自身吸收，故两侧栏不另计 */
+.col-grip { width: 6px; flex-shrink: 0; cursor: col-resize; border-radius: 3px;
+  background: transparent; transition: background .15s; align-self: stretch; }
+.col-grip:hover, .col-grip:active { background: var(--el-color-primary-light-7, #c6e2ff); }
 
 /* 左栏 */
 .ws-left {

@@ -130,6 +130,7 @@
         :key="q.id"
         class="question-card"
         @click="viewDetail(q)"
+        @contextmenu.prevent="qMenu($event, q)"
       >
         <div class="card-header">
           <div class="card-badges">
@@ -602,6 +603,7 @@ import { ref, onMounted, computed } from 'vue'
 import { useRouter } from 'vue-router'
 import request from '../utils/request'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import { openMenu } from '../utils/contextMenu'
 import {
   Plus, Search, More, Edit, Delete, Collection, Close, Upload, Share,
   Document, DocumentDelete, DocumentChecked, Warning, VideoPlay, PictureFilled, Picture,
@@ -974,6 +976,18 @@ const updateSource = async () => {
   } catch (e) {
     ElMessage.error('更新失败')
   }
+}
+
+// v7.61 题目卡片右键菜单：与卡上 More 下拉同一套 handleCardAction，归属门控（is_owner/is_public）口径一致
+const qMenu = (e, q) => {
+  openMenu(e, [
+    { label: '查看详情', icon: 'View', onClick: () => viewDetail(q) },
+    { label: '编辑', icon: 'EditPen', divided: true, disabled: !q.is_owner, onClick: () => handleCardAction('edit', q) },
+    { label: q.is_public ? '移出公共题库' : '加入公共题库', icon: 'Share', disabled: !q.is_owner, onClick: () => handleCardAction('toggle_public', q) },
+    { label: '贴标签', icon: 'Collection', disabled: !q.is_owner && !q.is_public, onClick: () => handleCardAction('add_tag', q) },
+    { label: '讨论区', icon: 'ChatDotRound', onClick: () => handleCardAction('discuss', q) },
+    { label: '删除', icon: 'Delete', danger: true, divided: true, disabled: !q.is_owner, onClick: () => handleCardAction('delete', q) },
+  ])
 }
 
 const handleCardAction = (cmd, q) => {

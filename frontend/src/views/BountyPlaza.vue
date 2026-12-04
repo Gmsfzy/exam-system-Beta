@@ -53,7 +53,7 @@
     <el-empty v-if="!loading && !bounties.length" description="暂无悬赏，去发布第一个吧" />
 
     <div class="bounty-grid" v-loading="loading">
-      <div v-for="b in bounties" :key="b.id" class="bounty-card" @click="$router.push(`/bounties/${b.id}`)">
+      <div v-for="b in bounties" :key="b.id" class="bounty-card" @click="$router.push(`/bounties/${b.id}`)" @contextmenu.prevent="bountyMenu($event, b)">
         <div class="card-top">
           <el-tag size="small" :type="b.bounty_type === 'question' ? 'primary' : 'success'" effect="light">
             {{ b.bounty_type === 'question' ? '题目征集' : '答案征集' }}
@@ -85,12 +85,15 @@
 
 <script setup>
 import { ref, computed, onMounted } from 'vue'
+import { useRouter } from 'vue-router'
 import { Money, EditPen, GoldMedal, Search, Trophy, Wallet, Lock } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import { openMenu } from '../utils/contextMenu'
 import request from '../utils/request'
 import { useAuthStore } from '../stores/auth'
 
 const auth = useAuthStore()
+const router = useRouter()
 const isTeacher = computed(() => auth.user?.role === 'teacher')
 
 const bounties = ref([])
@@ -104,6 +107,34 @@ const pageSize = ref(12)
 const total = ref(0)
 
 const statusText = (s) => ({ open: '征集中', closed: '已采纳', expired: '已过期', cancelled: '已关闭', reviewing: '待审核', rejected: '被驳回' }[s] || s)
+
+// v7.61 悬赏卡片右键菜单：广场页无单卡写操作（采纳/关闭在详情页），菜单只给导航与复制
+// v7.63 补删除：仅发布者本人可见（后端 bounty_delete 同口径：非发布者 403、有采纳禁删），
+// 动作与 BountyDetail 页内删除同一 API，文案保持一致
+const bountyMenu = (e, b) => {
+  const items = [
+    { label: '查看详情', icon: 'View', onClick: () => router.push(`/bounties/${b.id}`) },
+    { label: '复制标题', icon: 'DocumentCopy', divided: true, onClick: () => {
+      navigator.clipboard.writeText(b.title)
+      ElMessage.success('已复制标题')
+    } },
+  ]
+  if (b.publisher_id === auth.user?.id) {
+    items.push({ label: '删除悬赏', icon: 'Delete', danger: true, divided: true, onClick: () => delBounty(b) })
+  }
+  openMenu(e, items)
+}
+
+const delBounty = async (b) => {
+  try {
+    await ElMessageBox.confirm('删除后不可恢复，确认删除该悬赏？', '删除悬赏', { type: 'error' })
+  } catch { return }
+  try {
+    await request.delete(`/api/bounties/${b.id}`)
+    ElMessage.success('已删除')
+    await load()
+  } catch (e) { /* 拦截器已提示 */ }
+}
 const statusTag = (s) => ({ open: 'warning', closed: 'success', expired: 'info', cancelled: 'info', reviewing: 'warning', rejected: 'danger' }[s] || 'info')
 
 // v4.5 待审核列表（教师）
