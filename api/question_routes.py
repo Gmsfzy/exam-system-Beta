@@ -3,6 +3,7 @@ from database.models import Question, Major, Course, Department, QuestionTypeEnu
 from database import db
 from config import Config
 import os
+import re
 import uuid
 import io
 import csv
@@ -566,74 +567,95 @@ def api_upload_file():
         logger.exception("文件上传失败 filename=%s", file.filename)
         return jsonify({'error': '文件保存失败，请稍后重试'}), 500
 
-def _parse_word_questions(file_storage):
-    """从Word文件中提取题目数据"""
-    import re
-    doc = Document(file_storage)
+def _clean_question_line(raw):
+    """行首装饰清洗（v7.67）：剥掉 markdown 标题/引用/列表符号与成对加粗标记。
+
+    Word 段落本就没有这些符号（空操作），但 AI 生成的练习题集是 markdown，
+    不加清洗则 `**第1题【单选题】**`、`- A. 选项` 这类行匹配不上题号/选项正则。
+    """
+    s = str(raw if raw is not None else '').strip()
+    s = re.sub(r'^(?:#{1,6}\s+|>\s*|[-*+]\s+|[*_]{1,2})+', '', s)
+    s = re.sub(r'[*_]{1,2}$', '', s)
+    return s.strip()
+
+
+def _parse_question_lines(lines):
+    """按行解析「题号/选项/答案/解析/知识点」固定格式为题块 dict 列表（v7.67 单源）。
+
+    接收任意文本行可迭代对象：Word 导入传段落文本，练习题集→题库同步传
+    markdown 行。口径只能有一份——同步端侧另写一套正则，等于把 Word 导入
+    已踩过的格式坑再踩一遍。
+    """
     questions = []
     current_major = ''
     current_question = {'content': '', 'options': [], 'answer': '', 'analysis': '', 'type': 'single_choice', 'difficulty': 'medium', 'major': '', 'knowledge': ''}
-    
-    for para in doc.paragraphs:
-        text = para.text.strip()
+
+    for raw in lines:
+        text = _clean_question_line(raw)
         if not text:
             continue
-        
+
         major_match = re.match(r'【(.+?)】', text)
         if major_match:
             current_major = major_match.group(1)
             continue
-        
+
         q_num_match = re.match(r'第(\d+)题', text)
         q_num_match2 = re.match(r'(\d+)\.', text)
-        
+
         if q_num_match or q_num_match2:
             if current_question['content']:
                 questions.append(current_question)
-            
+
             current_question = {'content': '', 'options': [], 'answer': '', 'analysis': '', 'type': 'single_choice', 'difficulty': 'medium', 'major': current_major, 'knowledge': ''}
-            
+
             type_match = re.search(r'【(.+?)】', text)
             if type_match:
                 type_text = type_match.group(1)
                 # 中文→枚举键：由事实源 LABELS 反转生成（v4.7 收敛，不再独立维护字典）
                 type_map = {label: key for key, label in QUESTION_TYPE_LABELS.items()}
                 current_question['type'] = type_map.get(type_text, 'single_choice')
-            
+
             diff_match = re.search(r'难度[:：](.+)', text)
             if diff_match:
                 diff_text = diff_match.group(1)
                 diff_map = {label: key for key, label in DifficultyEnum.LABELS.items()}
                 current_question['difficulty'] = diff_map.get(diff_text, 'medium')
             continue
-        
+
         if text.startswith(('A.', 'B.', 'C.', 'D.', 'E.', 'F.', 'G.', 'H.', 'A、', 'B、', 'C、', 'D、')):
             option_text = re.sub(r'^[A-H][.、]', '', text).strip()
             current_question['options'].append(option_text)
             continue
-        
+
         if text.startswith('答案：') or text.startswith('答案:'):
             current_question['answer'] = text.replace('答案：', '').replace('答案:', '').strip()
             continue
-        
+
         if text.startswith('解析：') or text.startswith('解析:'):
             current_question['analysis'] = text.replace('解析：', '').replace('解析:', '').strip()
             continue
-        
+
         # v7.56 Word 导入接知识点行（与 CSV/Excel 的「知识点」列同义，不写则留空）
         if text.startswith('知识点：') or text.startswith('知识点:'):
             current_question['knowledge'] = text.replace('知识点：', '').replace('知识点:', '').strip()
             continue
-        
+
         if current_question['content']:
             current_question['content'] += '\n' + text
         else:
             current_question['content'] = text
-    
+
     if current_question['content']:
         questions.append(current_question)
-    
+
     return questions
+
+
+def _parse_word_questions(file_storage):
+    """从Word文件中提取题目数据（行解析口径见 `_parse_question_lines`）"""
+    doc = Document(file_storage)
+    return _parse_question_lines(para.text for para in doc.paragraphs)
 
 def _get_or_create_major(major_name):
     """获取或创建专业"""

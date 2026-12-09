@@ -13,6 +13,9 @@
       </div>
     </div>
 
+    <!-- v7.67 规划应用跨模块引导条（只读，无 active 计划时不渲染） -->
+    <PlanContextBar />
+
     <div class="stats-row">
       <div class="stat-card">
         <div class="stat-icon" style="background: linear-gradient(135deg, #667eea 0%, #764ba2 100%)">
@@ -552,6 +555,7 @@
 <script setup>
 import { ref, computed, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
+import PlanContextBar from '../components/PlanContextBar.vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { openMenu } from '../utils/contextMenu'
 import { Plus, Search, MoreFilled, Calendar, Clock, Document, Star, Bell, User, Delete } from '@element-plus/icons-vue'

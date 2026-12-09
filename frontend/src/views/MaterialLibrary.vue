@@ -361,6 +361,18 @@
         </el-button>
       </template>
     </el-dialog>
+
+    <!-- v7.67 题集同步：推导不出专业时的兼容入口（资料未挂 KP 且无专业计划来源） -->
+    <el-dialog v-model="majorPicker.show" title="选择题集归属专业" width="420px">
+      <p style="margin:0 0 12px;color:#909399;font-size:13px">同步入库的题目挂到哪个专业？考试/作业选题时将按此专业可见。</p>
+      <el-select v-model="majorPicker.chosen" filterable placeholder="搜索并选择专业" style="width:100%" :loading="majorPicker.loading">
+        <el-option v-for="j in majorPicker.list" :key="j.id" :value="j.id" :label="j.name" />
+      </el-select>
+      <template #footer>
+        <el-button @click="majorPicker.show = false">取消</el-button>
+        <el-button type="primary" :loading="majorPicker.syncing" @click="doSyncWithMajor">同步入库</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -978,6 +990,44 @@ async function setPrimary(m) {
   } catch (e) { /* 拦截器已提示 */ }
 }
 
+// v7.67 练习题集→题库：后端规则解析同 Word 导入单源，不耗 AI 额度，重复点按题干去重
+async function syncToQuestions(m) {
+  try {
+    const { data } = await request.post(`/api/learning/materials/${m.id}/to-questions`, {})
+    ElMessage.success(data.message)
+  } catch (e) {
+    // 拦截器已弹错；后端带 need_major 说明推导不出专业，补一个专业下拉重发
+    if (e?.response?.data?.need_major) openMajorPicker(m)
+  }
+}
+
+const majorPicker = reactive({ show: false, loading: false, syncing: false, list: [], material: null, chosen: null })
+
+async function openMajorPicker(m) {
+  majorPicker.material = m
+  majorPicker.chosen = null
+  majorPicker.show = true
+  if (!majorPicker.list.length) {
+    majorPicker.loading = true
+    try {
+      const { data } = await request.get('/api/majors')
+      majorPicker.list = Array.isArray(data) ? data : (data.items || [])
+    } catch (e) { /* 拦截器已提示 */ }
+    majorPicker.loading = false
+  }
+}
+
+async function doSyncWithMajor() {
+  if (!majorPicker.chosen) { ElMessage.warning('请先选择专业'); return }
+  majorPicker.syncing = true
+  try {
+    const { data } = await request.post(`/api/learning/materials/${majorPicker.material.id}/to-questions`, { major_id: majorPicker.chosen })
+    ElMessage.success(data.message)
+    majorPicker.show = false
+  } catch (e) { /* 拦截器已提示 */ }
+  majorPicker.syncing = false
+}
+
 function matMenu(e, m) {
   // 本人口径：收藏/公开栏里他人资料 owner_id≠myId；无 owner_id 的老数据按当前栏判
   const mine = m.owner_id == null ? (nav.value !== 'fav' && nav.value !== 'public')
@@ -988,6 +1038,10 @@ function matMenu(e, m) {
     // v7.66 主文件手动指定：同组互斥由后端保证，这里只发意图
     items.push({ label: m.is_primary ? '取消主文件' : '设为主文件', icon: 'Top',
       onClick: () => setPrimary(m) })
+    // v7.67 仅练习题集卡可同步题库（拍板口径：讲义课后习题想入库先另存为练习题集）
+    if (m.kind === 'quiz') {
+      items.push({ label: '同步到题库', icon: 'Promotion', onClick: () => syncToQuestions(m) })
+    }
     items.push({ label: m.is_public ? '取消公开' : '设为公开', icon: 'Share', divided: true,
       onClick: () => togglePublic(m) })
   } else {

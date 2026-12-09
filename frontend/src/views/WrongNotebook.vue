@@ -5,6 +5,9 @@
       <p class="subtitle">自动收录考试/竞赛/练习答错的题目，重做直到掌握</p>
     </div>
 
+    <!-- v7.67 规划应用跨模块引导条（只读，无 active 计划时不渲染） -->
+    <PlanContextBar />
+
     <!-- 筛选 -->
     <div class="filter-bar">
       <el-input
@@ -175,6 +178,7 @@
 <script setup>
 import { ref, computed, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
+import PlanContextBar from '../components/PlanContextBar.vue'
 import request from '../utils/request'
 import { errTip } from '../utils/errs'
 import { ElMessage, ElMessageBox } from 'element-plus'

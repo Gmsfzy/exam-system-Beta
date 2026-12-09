@@ -9474,3 +9474,148 @@ def api_completed_course_archive(course_id):
     db.session.add(mat)
     db.session.commit()
     return jsonify({'message': '结课档案已生成并归档到资料库', 'material_id': mat.id, 'created': True})
+
+
+# ── v7.67 练习题集→题库同步（自我学习产物经共享单一题库进在线考试/作业练习）──
+
+def _material_sync_chain(m):
+    """同步建题的专业链：资料自身 KP→章→课→专业，退来源计划的专业。
+
+    返回 (major_id, course_id, chapter_id)；Question.major_id 非空是硬前置，
+    推不出时返回 (None, None, None) 由端点引导用户手选（不静默塞默认专业）。"""
+    kp = db.session.get(KnowledgePoint, m.knowledge_point_id) if m.knowledge_point_id else None
+    if kp:
+        chapter = db.session.get(Chapter, kp.chapter_id) if kp.chapter_id else None
+        course = db.session.get(Course, chapter.course_id) if chapter and chapter.course_id else None
+        if course and course.major_id:
+            return course.major_id, course.id, (chapter.id if chapter else None)
+    plan = db.session.get(StudyPlan, m.plan_id) if m.plan_id else None
+    if plan and plan.major_id:
+        return plan.major_id, plan.course_id, None
+    return None, None, None
+
+
+@api_learning_bp.route('/learning/materials/<int:mid>/to-questions', methods=['POST'])
+@limiter.limit(RateLimitConfig.DATA_WRITE)
+def api_material_to_questions(mid):
+    """把「练习题集」资料同步进共享题库：creator=本人 / 私有 / source=ai，按题干幂等。
+
+    拍板口径（v7.67）：只同步 kind=quiz；只落 Question——考试/作业与题库同源，
+    入表后两模块走既有「选题」流程自然可用，不越权自动建考试/建作业。
+    解析走规则主路（quiz 模板本版已定死固定格式），与 Word 导入共用同一解析器，
+    确定性路径不耗 AI 额度；重复点击按题干去重不堆题。"""
+    user = verify_token()
+    if not user:
+        return jsonify({'message': '未登录'}), 401
+    m, err = _get_own_material(user, mid)
+    if err:
+        return err
+    if m.kind != 'quiz':
+        return jsonify({'message': '仅「练习题集」类资料可同步题库；讲义课后习题请先另存为练习题集'}), 400
+    data = request.get_json(silent=True) or {}
+    from api.question_routes import (_parse_question_lines, _normalize_options,
+                                     _normalize_knowledge)
+    items = [q for q in _parse_question_lines((m.content or '').splitlines())
+             if (q.get('content') or '').strip() and (q.get('answer') or '').strip()]
+    if not items:
+        return jsonify({'message': '正文未解析出题目：旧模板/降级生成的题集请先按新口径重新生成'}), 400
+    try:
+        explicit = int(data.get('major_id')) if data.get('major_id') not in (None, '') else None
+    except (TypeError, ValueError):
+        return jsonify({'message': 'major_id 必须为整数'}), 400
+    chain_major, course_id, chapter_id = _material_sync_chain(m)
+    if explicit is not None and not db.session.get(Major, explicit):
+        return jsonify({'message': '专业不存在'}), 400
+    major_id = explicit if explicit is not None else chain_major
+    if major_id is None:
+        return jsonify({'message': '未能推导专业（资料未挂知识点且无专业计划来源），请选一个专业',
+                        'need_major': True}), 400
+    kp_fallback = None
+    if m.knowledge_point_id:
+        kp0 = db.session.get(KnowledgePoint, m.knowledge_point_id)
+        kp_fallback = kp0.name if kp0 and kp0.status == 'active' else None
+    contents = [it['content'] for it in items]
+    exist = {r[0] for r in db.session.query(Question.content).filter(
+        Question.creator_id == user.id, Question.content.in_(contents)).all()}
+    created, skipped, ids = 0, 0, []
+    linked = None            # 本轮未建新题时保持 None：没挂新题也没得可报，区别于 0（挂了但没匹配上）
+    for it in items:
+        if it['content'] in exist:
+            skipped += 1
+            continue
+        knowledge = _normalize_knowledge(it.get('knowledge') or kp_fallback or '')
+        q = Question(content=it['content'],
+                     options=_normalize_options(it['options']),
+                     answer=it['answer'],
+                     analysis=it['analysis'],
+                     knowledge=knowledge,
+                     major_id=major_id, course_id=course_id, chapter_id=chapter_id,
+                     type=it['type'], difficulty=it['difficulty'],
+                     source='ai', creator_id=user.id, is_public=False)
+        db.session.add(q)
+        db.session.flush()
+        ids.append(q.id)
+        created += 1
+    if created:
+        db.session.commit()
+        # 挂接口径与手动建题/AI 出题完全同源：只认同专业 active 知识点、单题上限 5、
+        # 匹配不到绝不自动建 KP；题目已独立 commit，挂接属附带收益，失败不误报入库失败。
+        linked = 0
+        try:
+            for qid in ids:
+                q = db.session.get(Question, qid)
+                if q is not None and q.knowledge:
+                    linked += len(eng.link_question_kps_by_names(
+                        db.session, q, q.knowledge, major_id=major_id))
+            db.session.commit()
+        except Exception:
+            db.session.rollback()
+            linked = None
+            logger.exception('[learning] 题集同步挂知识点失败（题目已正常入库）material=%s', mid)
+        try:
+            from utils.redis_cache import invalidate_question_cache
+            invalidate_question_cache(major_id=major_id, course_id=course_id)
+        except Exception:
+            logger.exception('[learning] 题集同步题库缓存失效失败 material=%s', mid)
+    return jsonify({'message': '已同步 %s 题入题库，跳过重复 %s 题' % (created, skipped),
+                    'created': created, 'skipped': skipped, 'major_id': major_id,
+                    'question_ids': ids, 'kp_linked': linked})
+
+
+# ── v7.67 规划应用→跨模块只读联动引导条（不新建事实，答题自动核销走既有链路）──
+
+@api_learning_bp.route('/learning/active-plan-context', methods=['GET'])
+def api_active_plan_context():
+    """当前生效学习计划的只读摘要：供在线考试/作业练习/错题本页顶引导条。
+
+    拍板口径：规划应用后其他模块只展示关联引导、不代建考试/作业；多个 active
+    取最近创建的一份；practice 任务的答题推进已由 eng.auto_complete_tasks 在
+    答题链路里自动核销，本端点只读不算第二套账。"""
+    user = verify_token()
+    if not user:
+        return jsonify({'message': '未登录'}), 401
+    plan = StudyPlan.query.filter_by(user_id=user.id, status='active') \
+        .order_by(StudyPlan.id.desc()).first()
+    if not plan:
+        return jsonify({'has_plan': False})
+    tasks = plan.tasks or []
+    kp_ids, kps = set(), []
+    for t in tasks:
+        kp = t.knowledge_point
+        if kp and kp.id not in kp_ids:
+            kp_ids.add(kp.id)
+            kps.append({'id': kp.id, 'name': kp.name})
+    practice = [t for t in tasks if t.task_type == 'practice']
+    return jsonify({
+        'has_plan': True,
+        'plan_id': plan.id,
+        'title': plan.title,
+        'end_date': str(plan.end_date) if plan.end_date else None,
+        'task_total': len(tasks),
+        'task_done': sum(1 for t in tasks if t.status == 'done'),
+        'practice_total': len(practice),
+        'practice_done': sum(1 for t in practice if t.status == 'done'),
+        'kp_count': len(kps),
+        'kps': kps[:8],
+    })
+

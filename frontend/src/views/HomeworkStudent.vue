@@ -14,6 +14,9 @@
       </div>
     </div>
 
+    <!-- v7.67 规划应用跨模块引导条（只读，无 active 计划时不渲染） -->
+    <PlanContextBar />
+
     <el-radio-group v-model="view" style="margin-bottom: 12px">
       <el-radio-button value="all">全部</el-radio-button>
       <el-radio-button value="weekly">本周作业</el-radio-button>
@@ -81,6 +84,7 @@
 <script setup>
 import { ref, onMounted, watch } from 'vue'
 import { useRouter } from 'vue-router'
+import PlanContextBar from '../components/PlanContextBar.vue'
 import { Notebook, Refresh, UserFilled } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
 import { openMenu } from '../utils/contextMenu'
