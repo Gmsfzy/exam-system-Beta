@@ -1293,6 +1293,10 @@ class StudyMaterial(db.Model):
     # 需求，建表要多背一套镜像对账与级联清理。
     attachment_json = db.Column(JSONType)
     is_public = db.Column(db.Boolean, nullable=False, default=False)
+    # v7.66 主文件标记：同一知识点/文件夹一组资料里，被指定为「主文件」的那份排首要
+    # 位置（一般是完整讲义），习题/其它文档随其后成组展示。默认按形态判定（lecture
+    # 视为潜在主文件），此列供用户手动覆盖；互斥在写端点里保证，不建库级约束。
+    is_primary = db.Column(db.Boolean, nullable=False, default=False)
     views = db.Column(db.Integer, nullable=False, default=0)
     status = db.Column(db.String(10), nullable=False, default='active')  # active/removed（举报下架）
     created_at = db.Column(UTCDateTime, nullable=False, default=utcnow)

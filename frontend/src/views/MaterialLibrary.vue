@@ -145,6 +145,7 @@
           <el-button v-if="nav === 'public'" @click="setNav('all')">回我的资料</el-button>
         </el-empty>
         <div v-for="m in materials" :key="m.id" class="mat-card" v-loading="loading"
+             :class="{ 'mat-head': m.primary, 'mat-follow': m.group_id && !m.primary }"
              @contextmenu.prevent="matMenu($event, m)">
           <!-- 批量勾选只在「我的资料」视图出现：收藏栏与公开栏的删除/改档都不属于本人口径 -->
           <el-checkbox v-if="batchMode && canBatch" class="mat-check"
@@ -154,6 +155,8 @@
             <div class="mat-title">
               {{ m.title }}
               <el-tag size="small" :type="KIND_TAG[m.kind] || 'info'" effect="plain">{{ kindName(m.kind) }}</el-tag>
+              <!-- v7.66 主文件：后端按组算好的首位（手动指定优先、其次讲义形态），习题/其它随其后不占首 -->
+              <el-tag v-if="m.primary" size="small" type="warning" effect="dark">主文件</el-tag>
               <el-tag v-if="m.source === 'ai'" size="small" effect="plain">AI</el-tag>
               <el-tag v-if="m.is_public" size="small" type="success" effect="plain">已公开</el-tag>
               <el-tag v-if="m.status === 'removed'" size="small" type="danger">已下架</el-tag>
@@ -950,6 +953,31 @@ function removeMaterialConfirm(m) {
     .then(() => removeMaterial(m)).catch(() => {})
 }
 
+// v7.66 导出正文 Markdown：带 token 的私有接口，走 blob + createObjectURL（与 StudyInsights 同法）
+async function exportMaterialMd(m) {
+  try {
+    const res = await request.get(`/api/learning/materials/${m.id}/export.md`, { responseType: 'blob' })
+    const url = URL.createObjectURL(res.data)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = `${(m.title || 'material').replace(/[\\/:*?"<>|]/g, '_')}.md`
+    document.body.appendChild(a)
+    a.click()
+    a.remove()
+    URL.revokeObjectURL(url)
+    ElMessage.success('已导出 Markdown 文件')
+  } catch (e) { /* 拦截器已提示 */ }
+}
+
+// v7.66 设/取消主文件：成功后重拉列表，排序与组内徒章由后端重新计算
+async function setPrimary(m) {
+  try {
+    const { data } = await request.post(`/api/learning/materials/${m.id}/primary`, { primary: !m.is_primary })
+    ElMessage.success(data.message)
+    loadMaterials()
+  } catch (e) { /* 拦截器已提示 */ }
+}
+
 function matMenu(e, m) {
   // 本人口径：收藏/公开栏里他人资料 owner_id≠myId；无 owner_id 的老数据按当前栏判
   const mine = m.owner_id == null ? (nav.value !== 'fav' && nav.value !== 'public')
@@ -957,6 +985,9 @@ function matMenu(e, m) {
   const items = [{ label: '阅读', icon: 'View', onClick: () => openView(m) }]
   if (mine) {
     items.push({ label: '编辑', icon: 'EditPen', onClick: () => openEdit(m) })
+    // v7.66 主文件手动指定：同组互斥由后端保证，这里只发意图
+    items.push({ label: m.is_primary ? '取消主文件' : '设为主文件', icon: 'Top',
+      onClick: () => setPrimary(m) })
     items.push({ label: m.is_public ? '取消公开' : '设为公开', icon: 'Share', divided: true,
       onClick: () => togglePublic(m) })
   } else {
@@ -964,7 +995,9 @@ function matMenu(e, m) {
       onClick: () => favToggle(m) })
     items.push({ label: '举报', icon: 'Warning', onClick: () => openReport(m) })
   }
-  items.push({ label: '复制标题', icon: 'DocumentCopy', divided: true, onClick: () => copyMatTitle(m) })
+  // v7.66 正文下载：补上附件 download 之外的 Markdown 导出口子，公开资料他人也能存
+  items.push({ label: '导出 Markdown', icon: 'Download', divided: true, onClick: () => exportMaterialMd(m) })
+  items.push({ label: '复制标题', icon: 'DocumentCopy', onClick: () => copyMatTitle(m) })
   if (mine) {
     items.push({ label: '删除', icon: 'Delete', danger: true, onClick: () => removeMaterialConfirm(m) })
   }
@@ -1113,6 +1146,9 @@ onMounted(() => {
 .rp-kp { color: #6366f1; }
 .kp-pick { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .mat-card { display: flex; align-items: center; gap: 8px; background: var(--el-bg-color, #fff); border: 1px solid var(--el-border-color-lighter, #ebeef5); border-radius: 8px; padding: 12px 14px; margin-bottom: 10px; }
+/* v7.66 主文件成组：主卡左侧色条标记，同组随附卡（习题/其它）缩进体现联动从属，不另起列表 */
+.mat-head { border-left: 3px solid #e6a23c; }
+.mat-follow { margin-left: 22px; border-left: 3px solid var(--el-border-color-lighter, #ebeef5); }
 .mat-main { flex: 1; min-width: 0; cursor: pointer; }
 .mat-title { font-weight: 600; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .mat-excerpt { color: #606266; font-size: 13px; margin: 4px 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

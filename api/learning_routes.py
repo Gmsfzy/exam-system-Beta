@@ -8014,12 +8014,17 @@ def _attachments_out(m):
                                  f'/api/learning/materials/{m.id}/attachments')
 
 
-def _material_to_dict(m, with_content=False, current_user_id=None):
+def _material_to_dict(m, with_content=False, current_user_id=None,
+                      primary=False, group_id=None):
     from ai_service.services import material_kind_name
     d = {'id': m.id, 'title': m.title, 'kind': m.kind,
          'kind_name': material_kind_name(m.kind), 'subject': m.subject,
          'difficulty': m.difficulty, 'folder_id': m.folder_id, 'source': m.source,
          'is_public': bool(m.is_public), 'views': m.views,
+         # v7.66 主文件：is_primary 是手动标记；primary 是本次列表里算出的组内首要位
+         # 置（手动优先、其次讲义形态）；group_id 为该组主文件 id，供前端把同主题
+         # 文档联动成组展示（默认与 primary 同步下发，向后兼容旧调用方仅多出字段）。
+         'is_primary': bool(m.is_primary), 'primary': bool(primary), 'group_id': group_id,
          'status': m.status, 'knowledge_point_id': m.knowledge_point_id,
          'knowledge_point_name': m.knowledge_point.name if m.knowledge_point else None,
          'plan_id': m.plan_id, 'task_id': m.task_id,
@@ -8131,6 +8136,47 @@ def api_material_generate():
                     'source': 'rule' if degraded else 'ai'})
 
 
+# v7.66 主文件默认由“讲义”形态承担（lecture 结构化讲义 / mindmap 讲义+导图）。
+_MATERIAL_HEAD_KINDS = ('lecture', 'mindmap')
+
+
+def _material_group_key(m):
+    """成组维度：知识点 > 文件夹 > 单份（无归属时每份自成一组）。"""
+    if m.knowledge_point_id:
+        return ('kp', m.knowledge_point_id)
+    if m.folder_id:
+        return ('folder', m.folder_id)
+    return ('solo', m.id)
+
+
+def _order_materials_by_group(mats):
+    """把资料按「主文件打头 + 同主题成组」重排，返回 [(m, is_head, head_id)]。
+
+    组内：手动 is_primary 优先→讲义形态优先→其余按更新时间倒序——即
+    习题/摘要与其它文档与主文件联动成组、但不占首位。组间按各组的最大
+    更新时间倒序（最近动过的主题置顶）。updated_at 列 NOT NULL，不担心空值比较。
+    """
+    from collections import OrderedDict
+    groups = OrderedDict()
+    for m in mats:
+        groups.setdefault(_material_group_key(m), []).append(m)
+    def _rank(m):
+        return (1 if m.is_primary else 0,
+                1 if m.kind in _MATERIAL_HEAD_KINDS else 0,
+                m.updated_at)
+    ordered = []
+    for items in groups.values():
+        items_sorted = sorted(items, key=_rank, reverse=True)
+        ordered.append(items_sorted)
+    ordered.sort(key=lambda g: max(m.updated_at for m in g), reverse=True)
+    out = []
+    for group in ordered:
+        head_id = group[0].id
+        for idx, m in enumerate(group):
+            out.append((m, idx == 0, head_id))
+    return out
+
+
 @api_learning_bp.route('/learning/materials', methods=['GET'])
 def api_material_list():
     """我的资料库：支持关键词/类型/文件夹/知识点/收藏（favorite=1 看收藏）筛选"""
@@ -8195,8 +8241,15 @@ def api_material_list():
                     query = (query.join(Course, Chapter.course_id == Course.id)
                              .filter(Course.major_id == major_id))
         mats = query.order_by(StudyMaterial.updated_at.desc()).limit(200).all()
-    return jsonify({'items': [_material_to_dict(m, current_user_id=user.id) for m in mats],
-                    'total': len(mats), 'kind_groups': _kind_groups(user)})
+    if fav_only:
+        # 收藏栏是平铺视图（收藏的是别人的资料，组归属不属于「我的」口径），不套主文件排序
+        items = [_material_to_dict(m, current_user_id=user.id) for m in mats]
+    else:
+        # v7.66 主文件成组：同知识点/文件夹的资料联动排列，讲义/手动指定的主文件
+        # 打头，习题与其它文档随其后但不占首位；group_id 下发组首 id 供前端画组
+        items = [_material_to_dict(m, current_user_id=user.id, primary=head, group_id=gid)
+                 for m, head, gid in _order_materials_by_group(mats)]
+    return jsonify({'items': items, 'total': len(mats), 'kind_groups': _kind_groups(user)})
 
 
 # 归档顺序与「生成学习文档」下拉一致（v7.18 需求 i）：教案一栏、练习题集一栏……
@@ -8399,6 +8452,44 @@ def api_material_attachment_download(mid, idx):
                                download_name=att.get('name') or stored)
 
 
+@api_learning_bp.route('/learning/materials/<int:mid>/export.md', methods=['GET'])
+def api_material_export_md(mid):
+    """v7.66 导出资料正文为 Markdown：本人永久可用，公开资料与教师监管可见。
+
+    补的是正文下载的缺口——附件一直有 /attachments/<idx>/download，但 Markdown
+    正文没有导出口子（心得/笔记都有 export.md，资料库是对齐它们的做法）。权限
+    口径与附件下载一致（L8433），但私有资料对他人返 404 而非 403——不暴露存在性，
+    与详情接口 L8411 同形。"""
+    user = verify_token()
+    if not user:
+        return jsonify({'message': '未登录'}), 401
+    m = db.session.get(StudyMaterial, mid)
+    if not m or m.status != 'active':
+        return jsonify({'message': '资料不存在'}), 404
+    if m.user_id != user.id and not (m.is_public or user.is_teacher()):
+        return jsonify({'message': '资料不存在'}), 404
+    from ai_service.services import material_kind_name
+    meta = [f'> 形态：{material_kind_name(m.kind)}']
+    if m.subject:
+        meta.append(f'> 学科：{m.subject}')
+    meta.append(f'> 更新时间：{fmt_local(m.updated_at, "%Y-%m-%d %H:%M")}')
+    lines = [f'# {m.title}', ''] + meta + ['']
+    body_md = (m.content or '').strip()
+    if body_md:
+        lines += [body_md, '']
+    atts = _normalize_attachments(m.attachment_json or [])
+    if atts:
+        lines += ['## 附件', '']
+        lines += [f'- {a.get("name") or a.get("filename") or "附件"}' for a in atts]
+        lines.append('')
+    body = '\n'.join(lines).rstrip() + '\n'
+    filename = re.sub(r'[\\/:*?"<>|\r\n]+', '_', m.title or 'material').strip()[:60] or 'material'
+    return Response(
+        body, mimetype='text/markdown; charset=utf-8',
+        headers={'Content-Disposition':
+                 f"attachment; filename=export.md; filename*=UTF-8''{quote(filename)}.md"})
+
+
 @api_learning_bp.route('/learning/materials/<int:mid>', methods=['PUT'])
 @limiter.limit(RateLimitConfig.DATA_WRITE)
 def api_material_update(mid):
@@ -8441,6 +8532,42 @@ def api_material_update(mid):
         m.attachment_json = _normalize_attachments(data.get('attachments')) or None
     db.session.commit()
     return jsonify({'message': '已保存', 'material': _material_to_dict(m)})
+
+
+@api_learning_bp.route('/learning/materials/<int:mid>/primary', methods=['POST'])
+@limiter.limit(RateLimitConfig.DATA_WRITE)
+def api_material_primary(mid):
+    """v7.66 设/取消主文件：同组（知识点 > 文件夹 > 单份）内互斥。
+
+    互斥清理逐条取 ORM 对象赋值，不用 `Query.update()`：实时镜像只认 session 的
+    new/dirty/deleted（_detach_material_refs 同一条教训），bulk 写会让拷走的
+    SQLite 留下多个 is_primary=true 的脏组。primary=false 即取消，允许一组暂无主文件
+    （排序自动回退到讲义形态打头）。"""
+    user = verify_token()
+    if not user:
+        return jsonify({'message': '未登录'}), 401
+    m, err = _get_own_material(user, mid)
+    if err:
+        return err
+    data = request.get_json(silent=True) or {}
+    want = bool(data.get('primary', True))
+    if want:
+        key = _material_group_key(m)
+        if key[0] != 'solo':
+            q = StudyMaterial.query.filter(StudyMaterial.user_id == user.id,
+                                           StudyMaterial.status == 'active',
+                                           StudyMaterial.id != m.id)
+            if key[0] == 'kp':
+                q = q.filter(StudyMaterial.knowledge_point_id == m.knowledge_point_id)
+            else:
+                q = q.filter(StudyMaterial.knowledge_point_id.is_(None),
+                             StudyMaterial.folder_id == m.folder_id)
+            for sib in q.all():
+                sib.is_primary = False
+    m.is_primary = want
+    db.session.commit()
+    return jsonify({'message': '已设为主文件' if want else '已取消主文件',
+                    'material': _material_to_dict(m)})
 
 
 def _detach_material_refs(m):
