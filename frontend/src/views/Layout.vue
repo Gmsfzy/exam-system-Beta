@@ -598,6 +598,8 @@ const learningGroups = [
     key: 'knowledge', label: '资料空间', icon: iconMap.Collection,
     children: [
       { path: '/learning/materials', label: '资料库' },
+      // v7.65 结课归档：学完且及格的专业课程自动列入，本程资料随课归集
+      { path: '/learning/completed-courses', label: '结课归档' },
     ]
   },
   {

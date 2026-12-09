@@ -113,6 +113,8 @@ const routes = [
       // 查看他人公开的学习报告（后端按 is_study_report_public 门控）
       { path: 'learning/report/:uid', name: 'StudyReportPublic', component: () => import('../views/StudyReport.vue'), meta: { module: 'learning' } },
       { path: 'learning/materials', name: 'MaterialLibrary', component: () => import('../views/MaterialLibrary.vue'), meta: { module: 'learning' } },
+      // v7.65 结课归档：双门槛自动判定的结课课程 + 本程资料随课归集（挂在「资料空间」组下）
+      { path: 'learning/completed-courses', name: 'CompletedCourses', component: () => import('../views/CompletedCourses.vue'), meta: { module: 'learning' } },
       // v7.44 学习广场已下线（公开资料浏览入口收敛回资料库，证书/心得入口已归入各自菜单）：旧地址重定向，收藏链接不 404
       { path: 'learning/explore', redirect: '/learning/materials', meta: { module: 'learning' } },
       { path: 'learning/user/:uid', name: 'LearningUserHome', component: () => import('../views/UserHome.vue'), meta: { module: 'learning' } },
